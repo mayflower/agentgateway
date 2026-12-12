@@ -1,0 +1,116 @@
+name: Production images
+
+on:
+  push:
+    branches: [production]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: production-images
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+  VERSION: 0.0.0-production.${{ github.sha }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: blacksmith-4vcpu-ubuntu-2404
+          - arch: arm64
+            runner: blacksmith-4vcpu-ubuntu-2404-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile controller
+        working-directory: controller
+        env:
+          CGO_ENABLED: "0"
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          go build -trimpath -tags=disable_pgv,agent \
+            -ldflags="-X github.com/agentgateway/agentgateway/controller/pkg/version.Version=$VERSION -s -w" \
+            -o "_output/pkg/agentgateway/agentgateway-linux-$GOARCH" ./cmd/agentgateway
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build controller
+        id: controller
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: controller/_output/pkg/agentgateway
+          file: controller/cmd/agentgateway/Dockerfile.agentgateway
+          build-args: GOARCH=${{ matrix.arch }}
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ env.REGISTRY }}/controller,push-by-digest=true,name-canonical=true,push=true
+      - name: Build musl proxy
+        id: proxy
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          # The arm64 musl build requires mimalloc instead of jemalloc.
+          build-args: |
+            BUILDER=musl
+            VERSION=${{ env.VERSION }}
+            GIT_REVISION=${{ github.sha }}
+            CARGO_NO_DEFAULT_FEATURES=true
+            CARGO_FEATURES=agentgateway-app/ui agentgateway-app/mimalloc agentgateway-app/crypto-aws-lc
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ env.REGISTRY }}/agentgateway,push-by-digest=true,name-canonical=true,push=true
+      - name: Record digests
+        run: |
+          mkdir -p digests/{agentgateway,controller}
+          echo "${{ steps.proxy.outputs.digest }}" > digests/agentgateway/${{ matrix.arch }}
+          echo "${{ steps.controller.outputs.digest }}" > digests/controller/${{ matrix.arch }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: digests-${{ matrix.arch }}
+          path: digests/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digests-*
+          merge-multiple: true
+          path: digests
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Publish multi-platform images
+        run: |
+          for image in agentgateway controller; do
+            repo="$REGISTRY/$image"
+            docker buildx imagetools create \
+              -t "$repo:production-$GITHUB_SHA" -t "$repo:production" \
+              "$repo@$(cat "digests/$image/amd64")" "$repo@$(cat "digests/$image/arm64")"
+            docker buildx imagetools inspect "$repo:production-$GITHUB_SHA"
+          done
