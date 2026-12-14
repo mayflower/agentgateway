@@ -147,3 +147,58 @@ for (const transition of ['header', 'missing', 'round trip'] as const) {
 		});
 	});
 }
+
+for (const edit of ['enable', 'path', 'disable'] as const) {
+	test(`DPoP and file actor – ${edit}`, async ({ page }) => {
+		const config = emptyConfig();
+		const exchange = {
+			host: 'id.example.com:443',
+			path: '/token',
+			audiences: ['service'],
+			policies: { requestHeaderModifier: { remove: ['x-extra'] } },
+			actorToken: {
+				source: { file: '/run/actor' },
+				tokenType: 'urn:ietf:params:oauth:token-type:jwt',
+				enforceMayAct: true
+			}
+		};
+		(config.mcp as { targets: unknown[] }).targets = [
+			{
+				name: 'docs',
+				mcp: { host: 'http://docs.example.com/mcp' },
+				policies: {
+					backendAuth: {
+						oauthTokenExchange: edit === 'enable' ? exchange : { ...exchange, dpop: true }
+					}
+				}
+			}
+		];
+		const gateway = await mockGateway(page, config);
+		await page.goto('/mcp/servers');
+		await page
+			.getByRole('row', { name: /docs/ })
+			.getByRole('button', { name: 'Edit server' })
+			.click();
+		await page.getByRole('button', { name: 'Continue', exact: true }).click();
+		await page
+			.getByRole('button', { name: edit === 'path' ? /Incoming tokens/ : /Backend token/ })
+			.click();
+		if (edit === 'path') await page.getByLabel('Actor token file').fill('/run/next');
+		else await page.getByRole('checkbox', { name: /Use DPoP/ }).setChecked(edit === 'enable');
+		await page.getByRole('button', { name: 'Save server' }).click();
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		const saved = gateway.postedConfigs[0] as {
+			mcp: { targets: Array<{ policies: { backendAuth: unknown } }> };
+		};
+		expect(saved.mcp.targets[0].policies.backendAuth).toEqual({
+			oauthTokenExchange: {
+				...exchange,
+				...(edit === 'disable' ? {} : { dpop: true }),
+				actorToken: {
+					...exchange.actorToken,
+					source: { file: edit === 'path' ? '/run/next' : '/run/actor' }
+				}
+			}
+		});
+	});
+}
