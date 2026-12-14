@@ -203,6 +203,7 @@ impl GrantChain {
 			(resources, Vec::new())
 		};
 		OAuthTokenExchangeAuth {
+			dpop: None,
 			target: issuer.target,
 			path: issuer.path,
 			grant_type: OAuthGrantType::TokenExchange,

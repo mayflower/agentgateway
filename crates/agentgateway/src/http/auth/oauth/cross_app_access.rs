@@ -61,6 +61,14 @@ impl serde::Serialize for CrossAppAccessAuth {
 /// server then exchanges for the backend access token.
 #[apply(schema!)]
 pub(super) struct CrossAppAccessAuthConfig {
+	/// Use one DPoP key for issuance, JWT-DPoP redemption and backend requests.
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		with = "crate::http::dpop"
+	)]
+	#[cfg_attr(feature = "schema", schemars(with = "bool"))]
+	pub(super) dpop: Option<crate::http::dpop::Dpop>,
 	/// The user's IdP authorization server, used for the RFC 8693 token exchange.
 	pub(super) identity_provider: CrossAppAccessEndpoint,
 	/// Authorization server that redeems the grant for an access token.
@@ -170,6 +178,7 @@ fn is_default_subject_token_type(token_type: &OAuthTokenType) -> bool {
 impl From<CrossAppAccessAuthConfig> for CrossAppAccessAuth {
 	fn from(config: CrossAppAccessAuthConfig) -> Self {
 		let CrossAppAccessAuthConfig {
+			dpop,
 			identity_provider,
 			resource_authorization_server,
 			audience,
@@ -181,7 +190,7 @@ impl From<CrossAppAccessAuthConfig> for CrossAppAccessAuth {
 			cache,
 		} = config;
 		let CrossAppAccessSubjectToken { source, token_type } = subject_token.unwrap_or_default();
-		let oauth = GrantChain {
+		let mut oauth = GrantChain {
 			profile: profile.into(),
 			issuer: identity_provider.into(),
 			redeemer: resource_authorization_server.into(),
@@ -193,6 +202,7 @@ impl From<CrossAppAccessAuthConfig> for CrossAppAccessAuth {
 			cache,
 		}
 		.into_token_exchange();
+		oauth.dpop = dpop;
 		Self { oauth }
 	}
 }
@@ -231,6 +241,7 @@ impl CrossAppAccessAuth {
 			cache,
 		} = GrantChain::from_token_exchange(&self.oauth, &POLICY)?;
 		Ok(CrossAppAccessAuthConfig {
+			dpop: self.oauth.dpop.clone(),
 			identity_provider: CrossAppAccessEndpoint::try_from_grant_endpoint(
 				issuer,
 				"identity provider",
@@ -276,6 +287,7 @@ impl CrossAppAccessAuth {
 			None => None,
 		};
 		let config = CrossAppAccessAuthConfig {
+			dpop: None,
 			identity_provider: CrossAppAccessEndpoint::from_proto(t.identity_provider, diagnostics)?,
 			resource_authorization_server: CrossAppAccessEndpoint::from_proto(
 				t.resource_authorization_server,

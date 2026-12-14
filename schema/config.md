@@ -7898,6 +7898,7 @@ These types are used by many fields. Fields of these types link here instead of 
 |`<BackendAuth>.oauthTokenExchange.service.port`|integer|Port on the target Service to route to.|
 |`<BackendAuth>.oauthTokenExchange.host`|string|Hostname or IP address|
 |`<BackendAuth>.oauthTokenExchange.backend`|string|Explicit backend reference. Backend must be defined in the top level backends list|
+|`<BackendAuth>.oauthTokenExchange.dpop`|boolean|Bind the exchanged token to this policy and sign backend requests with DPoP.|
 |`<BackendAuth>.oauthTokenExchange.policies`|[`<BackendPolicies>`](#backendpolicies)|Backend policies used when connecting to the service.|
 |`<BackendAuth>.oauthTokenExchange.path`|string|Token endpoint path on the backend; defaults to "/".|
 |`<BackendAuth>.oauthTokenExchange.grantType`|enum|Selects which RFC the request follows; defaults to token exchange (RFC 8693).<br>Possible values: `tokenExchange`, `jwtBearer`.|
@@ -7999,6 +8000,7 @@ These types are used by many fields. Fields of these types link here instead of 
 |`<BackendAuth>.oauthClientCredentials.cache.maxEntries`|integer|Maximum number of token exchange responses to keep in the cache. Set to 0 to disable.|
 |`<BackendAuth>.oauthClientCredentials.cache.defaultTtl`|string|TTL used when the token endpoint omits `expires_in`. Defaults to 300s.|
 |`<BackendAuth>.crossAppAccess`|object|Use Cross App Access (Identity Assertion / ID-JAG) to obtain a backend access token.<br>Cross App Access (Identity Assertion JWT Authorization Grant, ID-JAG). The user's identity<br>provider exchanges their ID token for an identity assertion, which the resource authorization<br>server then exchanges for the backend access token.|
+|`<BackendAuth>.crossAppAccess.dpop`|boolean|Use one DPoP key for issuance, JWT-DPoP redemption and backend requests.|
 |`<BackendAuth>.crossAppAccess.identityProvider`|object|The user's IdP authorization server, used for the RFC 8693 token exchange.<br>Exactly one of service, host, or backend may be set.|
 |`<BackendAuth>.crossAppAccess.identityProvider.service`|object|Service reference. Service must be defined in the top level services list.|
 |`<BackendAuth>.crossAppAccess.identityProvider.service.name`|string|Name of the target Service, as defined in the top-level `services` list.|

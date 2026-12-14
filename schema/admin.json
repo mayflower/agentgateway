@@ -2622,6 +2622,10 @@
       "description": "Exchanges the incoming request's token for a backend access token at an OAuth 2.0 token\nendpoint, using RFC 8693 token exchange or an RFC 7523 JWT bearer grant. Responses are cached.",
       "type": "object",
       "properties": {
+        "dpop": {
+          "description": "Bind the exchanged token to this policy and sign backend requests with DPoP.",
+          "type": "boolean"
+        },
         "policies": {
           "description": "Backend policies used when connecting to the service.",
           "anyOf": [
@@ -3180,6 +3184,10 @@
       "description": "Cross App Access (Identity Assertion JWT Authorization Grant, ID-JAG). The user's identity\nprovider exchanges their ID token for an identity assertion, which the resource authorization\nserver then exchanges for the backend access token.",
       "type": "object",
       "properties": {
+        "dpop": {
+          "description": "Use one DPoP key for issuance, JWT-DPoP redemption and backend requests.",
+          "type": "boolean"
+        },
         "identityProvider": {
           "description": "The user's IdP authorization server, used for the RFC 8693 token exchange.",
           "$ref": "#/$defs/CrossAppAccessEndpoint"
