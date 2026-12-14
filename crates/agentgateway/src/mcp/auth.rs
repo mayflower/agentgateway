@@ -350,15 +350,7 @@ fn uri_with_path(uri: Uri, path: &str) -> String {
 	}
 }
 
-fn request_uri_for_oauth_metadata(req: &Request) -> Uri {
-	let uri = req
-		.extensions()
-		.get::<filters::OriginalUrl>()
-		.map(|u| u.0.clone())
-		.unwrap_or_else(|| req.uri().clone());
-
-	crate::http::x_headers::apply_forwarded_scheme(uri, req.headers())
-}
+use crate::http::oauth::original_uri as request_uri_for_oauth_metadata;
 
 pub(super) async fn authorization_server_metadata(
 	req: &mut Request,
@@ -866,6 +858,9 @@ mod tests {
 		let req = ::http::Request::builder()
 			.uri("http://example.com/.well-known/oauth-protected-resource/mcp")
 			.header("x-forwarded-proto", "https")
+			.extension(crate::http::oauth::ForwardedScheme(
+				::http::uri::Scheme::HTTPS,
+			))
 			.body(Body::empty())
 			.expect("request should build");
 
@@ -913,6 +908,9 @@ mod tests {
 		let req = ::http::Request::builder()
 			.uri("http://gateway.example.com/.well-known/oauth-authorization-server/example/mcp")
 			.header("x-forwarded-proto", "https")
+			.extension(crate::http::oauth::ForwardedScheme(
+				::http::uri::Scheme::HTTPS,
+			))
 			.body(Body::empty())
 			.expect("request should build");
 
@@ -1031,6 +1029,9 @@ mod tests {
 			.uri("http://internal.example.com/.well-known/oauth-authorization-server/mcp")
 			.header("host", "internal.example.com")
 			.header("x-forwarded-proto", "https")
+			.extension(crate::http::oauth::ForwardedScheme(
+				::http::uri::Scheme::HTTPS,
+			))
 	}
 
 	#[rstest::rstest]
@@ -1474,6 +1475,44 @@ mod tests {
 			.expect("request should build");
 		req.extensions_mut().insert(auth);
 		req
+	}
+
+	#[tokio::test]
+	async fn dpop_mcp_authentication_and_challenge() {
+		use crate::http::jwt::tests::{build_signed_token_with_payload, setup_test_jwt};
+		let (validator, kid, issuer, aud) = setup_test_jwt();
+		let auth = McpAuthentication {
+			jwt_validator: Arc::new(validator),
+			..default_auth()
+		};
+		let signer = crate::http::dpop::Dpop::default();
+		let token = build_signed_token_with_payload(
+			kid,
+			serde_json::json!({
+				"iss":issuer,"aud":aud,"exp":jsonwebtoken::get_current_timestamp()+300,
+				"cnf":{"jkt":signer.thumbprint().unwrap()}
+			}),
+		);
+		let url = "https://gateway.example/obot/mcp";
+		let mut req = auth_request(url, auth.clone());
+		req.headers_mut().insert(
+			::http::header::AUTHORIZATION,
+			format!("DPoP {token}").parse().unwrap(),
+		);
+		let error = apply_token_validation(&mut req, &auth).await.unwrap_err();
+		let response = error.into_response_with_grpc(false);
+		assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+		let challenge = response.headers()[WWW_AUTHENTICATE].to_str().unwrap();
+		assert!(challenge.starts_with("DPoP "));
+		assert!(challenge.contains("invalid_dpop_proof"));
+		assert!(challenge.contains("resource_metadata="));
+		req.headers_mut().insert(
+			"dpop",
+			signer.proof("GET", url, Some(&token), None).unwrap(),
+		);
+		apply_token_validation(&mut req, &auth).await.unwrap();
+		assert!(req.extensions().get::<Claims>().is_some());
+		assert!(!req.headers().contains_key("dpop"));
 	}
 
 	fn default_auth() -> McpAuthentication {

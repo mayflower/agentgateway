@@ -22,6 +22,15 @@ const TRACE_POLICY_KIND: &str = "jwt";
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum TokenError {
+	#[error("ambiguous access token credentials")]
+	AmbiguousAuthorization,
+	#[error("invalid DPoP access token")]
+	InvalidDpopToken,
+	#[error("invalid DPoP proof")]
+	InvalidDpopProof,
+	#[error("DPoP-bound access token required")]
+	DpopRequired,
+
 	#[error("the token is invalid or malformed: {0:?}")]
 	Invalid(jsonwebtoken::errors::Error),
 
@@ -43,6 +52,8 @@ pub enum TokenError {
 
 #[derive(thiserror::Error, Debug)]
 pub enum JwkError {
+	#[error("requireDpop requires the default Authorization header with the \"Bearer \" prefix")]
+	InvalidDpopLocation,
 	#[error("failed to load JWKS: {0:#}")]
 	JwkLoadError(anyhow::Error),
 	#[error("failed to parse JWKS: {0}")]
@@ -80,6 +91,7 @@ pub struct Jwt {
 
 #[derive(Clone)]
 pub struct Provider {
+	require_dpop: bool,
 	issuer: String,
 	keys: HashMap<String, Jwk>,
 }
@@ -281,6 +293,9 @@ pub enum Mode {
 #[derive(Eq, PartialEq)]
 #[apply(schema_de!)]
 pub struct JWTValidationOptions {
+	/// Require proof of possession for access tokens from this issuer.
+	#[serde(default)]
+	pub require_dpop: bool,
 	/// Claims that must be present in the token before validation.
 	/// Only "exp", "nbf", "aud", "iss", "sub" are enforced; others
 	/// (including "iat" and "jti") are ignored.
@@ -288,6 +303,21 @@ pub struct JWTValidationOptions {
 	/// those implied by the configured issuer and audiences.
 	#[serde(default = "default_required_claims")]
 	pub required_claims: HashSet<String>,
+}
+
+fn supports_dpop(location: &AuthorizationLocation) -> bool {
+	matches!(location, AuthorizationLocation::Header { name, prefix }
+		if name == ::http::header::AUTHORIZATION
+			&& prefix.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("Bearer ")))
+}
+
+impl JWTValidationOptions {
+	pub(crate) fn validate_location(&self, location: &AuthorizationLocation) -> Result<(), JwkError> {
+		if self.require_dpop && !supports_dpop(location) {
+			return Err(JwkError::InvalidDpopLocation);
+		}
+		Ok(())
+	}
 }
 
 fn default_required_claims() -> HashSet<String> {
@@ -313,6 +343,7 @@ fn warn_unsupported_claims(required_claims: &HashSet<String>) {
 impl Default for JWTValidationOptions {
 	fn default() -> Self {
 		Self {
+			require_dpop: false,
 			required_claims: default_required_claims(),
 		}
 	}
@@ -351,6 +382,10 @@ impl LocalJwtConfig {
 			),
 		};
 
+		for pc in &providers_cfg {
+			pc.jwt_validation_options
+				.validate_location(&authorization_location)?;
+		}
 		let mut providers = Vec::with_capacity(providers_cfg.len());
 		for pc in providers_cfg {
 			let jwks: JwkSet = pc
@@ -488,7 +523,12 @@ impl Provider {
 		if keys.is_empty() && jwk_count > 0 {
 			return Err(JwkError::NoUsableKeys);
 		}
-		Ok(Provider { issuer, keys })
+		let require_dpop = jwt_validation_options.require_dpop;
+		Ok(Provider {
+			issuer,
+			keys,
+			require_dpop,
+		})
 	}
 }
 
@@ -586,7 +626,15 @@ impl Jwt {
 	}
 
 	pub(crate) fn has_token(&self, req: &Request) -> bool {
-		self.location.extract(req).is_some()
+		self.location.extract(req).is_some() || self.dpop_token(req).is_some()
+	}
+
+	fn dpop_token<'a>(&self, req: &'a Request) -> Option<&'a str> {
+		if supports_dpop(&self.location) {
+			crate::http::dpop::authorization(req)
+		} else {
+			None
+		}
 	}
 
 	pub async fn apply(
@@ -594,7 +642,22 @@ impl Jwt {
 		log: Option<&mut RequestLog>,
 		req: &mut Request,
 	) -> Result<(), TokenError> {
-		let Some(token) = self.location.extract(req) else {
+		let dpop = self.dpop_token(req);
+		let credentials = req.headers().get_all(::http::header::AUTHORIZATION);
+		if credentials.iter().count() > 1
+			&& credentials.iter().any(|value| {
+				value
+					.to_str()
+					.ok()
+					.and_then(|v| v.split_once(' '))
+					.is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("DPoP"))
+			}) {
+			return Err(TokenError::AmbiguousAuthorization);
+		}
+		let Some(token) = dpop
+			.map(std::borrow::Cow::Borrowed)
+			.or_else(|| self.location.extract(req))
+		else {
 			// In strict mode, we require a token
 			if self.mode == Mode::Strict {
 				dtrace::pol_result!(
@@ -602,6 +665,10 @@ impl Jwt {
 					Apply,
 					"rejected request because JWT is required but missing"
 				);
+				if !self.providers.is_empty() && self.providers.iter().all(|provider| provider.require_dpop)
+				{
+					return Err(TokenError::DpopRequired);
+				}
 				return Err(TokenError::Missing);
 			}
 			// Otherwise with no, don't attempt to authenticate.
@@ -612,7 +679,29 @@ impl Jwt {
 			);
 			return Ok(());
 		};
-		let claims = match self.validate_claims(&token) {
+		let is_dpop = dpop.is_some();
+		let validation = self
+			.validate_with_policy(&token)
+			.map_err(|e| {
+				if is_dpop {
+					TokenError::InvalidDpopToken
+				} else {
+					e
+				}
+			})
+			.and_then(|(claims, require_dpop)| {
+				let binding = claims.inner.get("cnf").and_then(|v| v.get("jkt"));
+				if is_dpop {
+					let jkt = binding
+						.and_then(Value::as_str)
+						.ok_or(TokenError::InvalidDpopToken)?;
+					crate::http::dpop::verify(req, jkt).map_err(|_| TokenError::InvalidDpopProof)?;
+				} else if binding.is_some() || require_dpop {
+					return Err(TokenError::DpopRequired);
+				}
+				Ok(claims)
+			});
+		let claims = match validation {
 			Ok(claims) => claims,
 			Err(e) if self.mode == Mode::Permissive => {
 				dtrace::pol_result!(
@@ -638,6 +727,9 @@ impl Jwt {
 			log.jwt_sub = Some(sub.to_string());
 		};
 		if !self.preserve_token {
+			if is_dpop {
+				req.headers_mut().remove("dpop");
+			}
 			self
 				.location
 				.remove(req)
@@ -658,6 +750,10 @@ impl Jwt {
 	}
 
 	pub fn validate_claims(&self, token: &str) -> Result<Claims, TokenError> {
+		self.validate_with_policy(token).map(|(claims, _)| claims)
+	}
+
+	fn validate_with_policy(&self, token: &str) -> Result<(Claims, bool), TokenError> {
 		let header = decode_header(token).map_err(|error| {
 			debug!(?error, "Received token with invalid header.");
 
@@ -694,7 +790,7 @@ impl Jwt {
 				continue;
 			};
 			match decode_with(key) {
-				Ok(claims) => return Ok(claims),
+				Ok(claims) => return Ok((claims, provider.require_dpop)),
 				Err(error) => {
 					debug!(?error, issuer = %provider.issuer, "Token is malformed or does not pass validation.");
 					first_error.get_or_insert(error);
@@ -708,20 +804,27 @@ impl Jwt {
 		// No provider has both the token's iss and kid.
 		// Covers: unknown issuer, iss missing or not a string, and iss matches but kid doesn't.
 		// Falls back to the original, first provider that has the kid so that the same errors are produced.
-		let key = self
+		let (key, require_dpop) = self
 			.providers
 			.iter()
-			.find_map(|provider| provider.keys.get(kid))
+			.find_map(|provider| {
+				provider
+					.keys
+					.get(kid)
+					.map(|key| (key, provider.require_dpop))
+			})
 			.ok_or_else(|| {
 				debug!(%kid, "Token refers to an unknown key.");
 
 				TokenError::UnknownKeyId(kid.to_owned())
 			})?;
 
-		decode_with(key).map_err(|error| {
-			debug!(?error, "Token is malformed or does not pass validation.");
+		decode_with(key)
+			.map(|claims| (claims, require_dpop))
+			.map_err(|error| {
+				debug!(?error, "Token is malformed or does not pass validation.");
 
-			TokenError::Invalid(error)
-		})
+				TokenError::Invalid(error)
+			})
 	}
 }
