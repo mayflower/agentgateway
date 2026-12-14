@@ -432,6 +432,23 @@ impl OAuthTokenExchangeAuth {
 				file.token().await.map_err(BackendAuthError::local)?
 			},
 		};
+		// A WAG used as an actor assertion is single-use. A cached file or
+		// control-plane snapshot cannot supply a new grant for each subject.
+		// Inspect the type only to diagnose configuration. The AS validates the JWT.
+		if jsonwebtoken::decode_header(token.expose_secret())
+			.ok()
+			.and_then(|h| h.typ)
+			.is_some_and(|typ| {
+				typ.eq_ignore_ascii_case("oauth-wag+jwt")
+					|| typ.eq_ignore_ascii_case("application/oauth-wag+jwt")
+			}) {
+			return Err(
+				BackendAuthError::local(anyhow::anyhow!(
+					"use a fresh WAG from actorToken.source.expression for each exchange"
+				))
+				.into(),
+			);
+		}
 		exchange.actor = Some(authorize_actor_token(
 			spec,
 			req,

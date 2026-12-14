@@ -141,3 +141,46 @@ Edit `config.yaml` and re-`curl` (hot-reloaded):
 pkill -f 'target/debug/agentgateway'    # stop the gateway (started with `cargo run`)
 docker compose -f examples/traffic-token-exchange/oauth-rfc8693/docker-compose.yaml down
 ```
+
+## Single-use actor grants
+
+A [workload authorization grant](https://datatracker.ietf.org/doc/html/draft-carleton-workload-authz-grant-02)
+is issued by a workload identity provider. The draft covers a workload
+acting for itself. Using a WAG as an RFC 8693 actor token requires
+authorization server support for this delegation profile.
+
+For a server that consumes each grant once, have a trusted provider issue
+a fresh grant for every request. Keep the grant in authorization metadata.
+The following standalone fragments assume an HTTP extAuthz adapter that
+authenticates the gateway and returns a JSON object with a `wag` field.
+The adapter endpoint and response format are examples. Configure the
+provider's authentication and TLS settings separately.
+
+```yaml
+# On the route, without an extAuthz cache
+policies:
+  extAuthz:
+    host: https://identity.example.org
+    protocol:
+      http:
+        path: '"/grants"'
+        addRequestHeaders:
+          :method: '"POST"'
+        metadata:
+          wag: json(response.body).wag
+```
+
+```yaml
+# Inside backendAuth.oauthTokenExchange, alongside clientAuth and resources
+actorToken:
+  source:
+    expression: extauthz.wag
+  tokenType: urn:ietf:params:oauth:token-type:jwt
+cache:
+  maxEntries: 0
+```
+
+The example disables exchange caching because each unique actor token
+has a distinct cache key. The gateway rejects a typed WAG from an actor
+token file or Kubernetes Secret. These sources remain available for
+reusable credentials.

@@ -5495,6 +5495,52 @@ async fn actor_event_identity_is_bounded_and_read_only_from_a_claims_object(
 	}
 }
 
+#[tokio::test]
+async fn wag_actor_must_come_from_a_fresh_request_source() {
+	let make = |id| {
+		format!(
+			"{}.{}.sig",
+			BASE64_URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"oauth-wag+jwt"}"#),
+			BASE64_URL_SAFE_NO_PAD.encode(json!({"jti":id}).to_string())
+		)
+	};
+	let grants = [make(1), make(2)];
+	let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(token_body())).await;
+	let mut policy = auth(endpoint(&mock));
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("actor.jwt");
+	std::fs::write(&path, &grants[0]).unwrap();
+	for spec in [
+		actor_token_from_file(&path, false),
+		ActorTokenSpec {
+			source: ActorTokenSource::Inline {
+				token: SecretString::from(grants[0].clone()),
+			},
+			..actor_token_with_header(false)
+		},
+	] {
+		policy.actor_token = Some(spec);
+		let mut req = incoming_request_with_bearer("subject");
+		assert!(policy.exchange_request(&mut req).await.is_err());
+	}
+	policy.actor_token = Some(
+		serde_json::from_value(
+			json!({"source":{"expression":"extauthz.wag"},"tokenType":TOKEN_TYPE_JWT}),
+		)
+		.unwrap(),
+	);
+	let client = policy_client();
+	for (subject, grant) in ["a", "b"].into_iter().zip(&grants) {
+		let mut req = incoming_request_with_bearer(subject);
+		let meta: crate::http::ext_authz::ExtAuthzDynamicMetadata =
+			serde_json::from_value(json!({"wag":grant})).unwrap();
+		req.extensions_mut().insert(meta);
+		let exchange = policy.exchange_request(&mut req).await.unwrap();
+		fetch_token(&client, &policy, exchange).await.unwrap();
+	}
+	assert_eq!(sent_actor_tokens(&mock).await, grants);
+}
+
 fn incoming_request_with_bearer(token: &str) -> crate::http::Request {
 	::http::Request::builder()
 		.uri("http://upstream/")
