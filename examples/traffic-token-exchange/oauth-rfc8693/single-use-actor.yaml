@@ -1,0 +1,34 @@
+binds:
+- port: 3000
+  listeners:
+  - protocol: HTTP
+    routes:
+    - policies:
+        retry:
+          attempts: 1
+          codes: [503]
+        timeout:
+          requestTimeout: 10s
+      backends:
+      - host: api.example.org:8080
+        policies:
+          extAuthz:
+            host: https://identity.example.org
+            protocol:
+              http:
+                path: '"/grants"'
+                addRequestHeaders:
+                  :method: '"POST"'
+                metadata:
+                  wag: json(response.body).wag
+          backendAuth:
+            oauthTokenExchange:
+              host: https://as.example.org
+              path: /token
+              audiences: [api]
+              actorToken:
+                source:
+                  expression: extauthz.wag
+                tokenType: urn:ietf:params:oauth:token-type:jwt
+              cache:
+                maxEntries: 0
