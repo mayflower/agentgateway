@@ -15,6 +15,7 @@ use super::{
 };
 use crate::client::DynamicBackendAddressValidation;
 use crate::http::auth::BackendAuthError;
+use crate::http::dpop::Dpop;
 use crate::http::filters::BackendRequestTimeout;
 use crate::http::oauth::{
 	GRANT_TYPE_CLIENT_CREDENTIALS, GRANT_TYPE_JWT_BEARER, GRANT_TYPE_TOKEN_EXCHANGE,
@@ -135,16 +136,37 @@ impl TokenResponse {
 		self,
 		expected_issued_token_type: Option<&OAuthTokenType>,
 		require_token_type: bool,
+		dpop: bool,
 	) -> Result<BackendAccessToken, FetchError> {
-		self.check_bearer(expected_issued_token_type, require_token_type)?;
+		self.check_access_token(expected_issued_token_type, require_token_type, dpop)?;
 		Ok(BackendAccessToken {
 			access_token: non_empty(self.access_token)?,
 			expires_in: self.expires_in,
 		})
 	}
 
-	fn into_grant(self, profile: GrantProfile) -> Result<AuthorizationGrant, FetchError> {
+	fn into_grant(
+		self,
+		profile: GrantProfile,
+		dpop: Option<&Dpop>,
+	) -> Result<AuthorizationGrant, FetchError> {
 		self.check_grant(profile)?;
+		if let Some(config) = dpop {
+			let claims =
+				super::decode_unverified_jwt_claims::<serde_json::Value>(self.access_token.expose_secret());
+			let expected = config.thumbprint().map_err(BackendAuthError::local)?;
+			if claims
+				.as_ref()
+				.and_then(|v| v.pointer("/cnf/jkt"))
+				.and_then(|v| v.as_str())
+				!= Some(expected.as_str())
+			{
+				return Err(
+					BackendAuthError::credential_provider(anyhow!("unexpected DPoP assertion binding"))
+						.into(),
+				);
+			}
+		}
 		Ok(AuthorizationGrant(non_empty(self.access_token)?))
 	}
 
@@ -175,14 +197,16 @@ impl TokenResponse {
 		}
 	}
 
-	fn check_bearer(
+	fn check_access_token(
 		&self,
 		expected_issued_token_type: Option<&OAuthTokenType>,
 		require_token_type: bool,
+		dpop: bool,
 	) -> Result<(), FetchError> {
+		let expected = if dpop { "DPoP" } else { "Bearer" };
 		match self.token_type.as_deref() {
-			Some(token_type) if token_type.eq_ignore_ascii_case("Bearer") => {},
-			None if !require_token_type => {},
+			Some(token_type) if token_type.eq_ignore_ascii_case(expected) => {},
+			None if !require_token_type && !dpop => {},
 			None => {
 				return Err(
 					BackendAuthError::credential_provider(anyhow!(
@@ -257,6 +281,7 @@ fn non_empty(token: SecretString) -> Result<SecretString, FetchError> {
 }
 
 enum RequestGrantType {
+	JwtDpop,
 	TokenExchange,
 	JwtBearer,
 	ClientCredentials,
@@ -272,6 +297,7 @@ impl From<OAuthGrantType> for RequestGrantType {
 }
 
 pub(super) struct TokenRequestSpec<'a> {
+	dpop: Option<&'a Dpop>,
 	uri: &'a str,
 	grant_type: RequestGrantType,
 	client_auth: Option<&'a OAuthClientAuth>,
@@ -293,6 +319,7 @@ impl<'a> From<&'a OAuthTokenExchangeAuth> for ConfiguredTokenEndpoint<'a> {
 			target: auth.target.target.target.as_ref(),
 			policies: &auth.target.target.policies,
 			request: TokenRequestSpec {
+				dpop: auth.dpop.as_ref(),
 				uri: auth.target.path.as_ref().map_or_else(
 					|| {
 						if auth.path.is_empty() {
@@ -314,12 +341,13 @@ impl<'a> From<&'a OAuthTokenExchangeAuth> for ConfiguredTokenEndpoint<'a> {
 	}
 }
 
-impl<'a> From<&'a GrantRedemption> for ConfiguredTokenEndpoint<'a> {
-	fn from(auth: &'a GrantRedemption) -> Self {
+impl<'a> ConfiguredTokenEndpoint<'a> {
+	pub(super) fn for_redemption(auth: &'a GrantRedemption, dpop: Option<&'a Dpop>) -> Self {
 		Self {
 			target: auth.target.target.target.as_ref(),
 			policies: &auth.target.target.policies,
 			request: TokenRequestSpec {
+				dpop,
 				uri: auth.target.path.as_ref().map_or_else(
 					|| {
 						if auth.path.is_empty() {
@@ -330,7 +358,11 @@ impl<'a> From<&'a GrantRedemption> for ConfiguredTokenEndpoint<'a> {
 					},
 					|path| path.as_str(),
 				),
-				grant_type: RequestGrantType::JwtBearer,
+				grant_type: if dpop.is_some() {
+					RequestGrantType::JwtDpop
+				} else {
+					RequestGrantType::JwtBearer
+				},
 				client_auth: auth.client_auth.as_ref(),
 				audiences: &auth.audiences,
 				scopes: &auth.scopes,
@@ -347,6 +379,7 @@ impl<'a> From<&'a OAuthClientCredentialsAuth> for ConfiguredTokenEndpoint<'a> {
 			target: auth.target.target.target.as_ref(),
 			policies: &auth.target.target.policies,
 			request: TokenRequestSpec {
+				dpop: None,
 				uri: auth.target.path.as_ref().map_or_else(
 					|| {
 						if auth.path.is_empty() {
@@ -377,6 +410,7 @@ impl<'a> TokenRequestSpec<'a> {
 		requested_token_type: Option<OAuthTokenType>,
 	) -> Self {
 		Self {
+			dpop: None,
 			uri,
 			grant_type: RequestGrantType::TokenExchange,
 			client_auth: None,
@@ -396,7 +430,11 @@ pub(super) async fn request_backend_token(
 ) -> Result<BackendAccessToken, FetchError> {
 	send_via_backend(client, endpoint, req)
 		.await?
-		.into_backend_token(expected_issued_token_type, true)
+		.into_backend_token(
+			expected_issued_token_type,
+			true,
+			endpoint.request.dpop.is_some(),
+		)
 }
 
 pub(super) async fn request_grant(
@@ -407,7 +445,7 @@ pub(super) async fn request_grant(
 ) -> Result<AuthorizationGrant, FetchError> {
 	send_via_backend(client, endpoint, req)
 		.await?
-		.into_grant(profile)
+		.into_grant(profile, endpoint.request.dpop)
 }
 
 pub(super) async fn request_token_at_uri(
@@ -427,27 +465,59 @@ pub(super) async fn request_token_at_uri(
 		.map_err(classify_token_endpoint_call_error)?;
 	decode_token_response(resp, response_limit, &sent_credentials)
 		.await?
-		.into_backend_token(spec.requested_token_type.as_ref(), false)
+		.into_backend_token(spec.requested_token_type.as_ref(), false, false)
 }
 
 async fn send_via_backend(
 	client: &PolicyClient,
-	endpoint: &ConfiguredTokenEndpoint<'_>,
+	spec: &ConfiguredTokenEndpoint<'_>,
 	req: &ExchangeRequest,
 ) -> Result<TokenResponse, FetchError> {
-	let (mut req, sent_credentials) = build_token_request(&endpoint.request, req)?;
-	req
-		.extensions_mut()
-		.insert(BackendRequestTimeout(DEFAULT_TOKEN_ENDPOINT_TIMEOUT));
-
-	req.extensions_mut().insert(dtrace::UntracedRequest);
-	let resp = client
-		.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Oidc)
-		.call_reference_with_policies(req, endpoint.target, endpoint.policies)
-		.await
-		.map_err(classify_token_endpoint_call_error)?;
-	let limit = http::response_buffer_limit(&resp);
-	decode_token_response(resp, limit, &sent_credentials).await
+	let mut retried = false;
+	loop {
+		let (mut request, mut sent_credentials) = build_token_request(&spec.request, req)?;
+		let handle = crate::http::dpop::TokenProof::default();
+		if let Some(config) = spec.request.dpop {
+			request.extensions_mut().insert(config.clone());
+			request.extensions_mut().insert(handle.clone());
+		}
+		request
+			.extensions_mut()
+			.insert(BackendRequestTimeout(DEFAULT_TOKEN_ENDPOINT_TIMEOUT));
+		request.extensions_mut().insert(dtrace::UntracedRequest);
+		let mut resp = client
+			.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Oidc)
+			.call_reference_with_policies(request, spec.target, spec.policies)
+			.await
+			.map_err(classify_token_endpoint_call_error)?;
+		if let Some(proof) = handle.0.get() {
+			sent_credentials.push(SecretString::from(
+				proof.to_str().map_err(BackendAuthError::local)?.to_owned(),
+			));
+		}
+		// Only retry an explicit nonce challenge. Rebuild both the client assertion
+		// and the proof, and never retry a consumed authorization grant.
+		if spec.request.dpop.is_some()
+			&& !retried
+			&& resp.status() == StatusCode::BAD_REQUEST
+			&& crate::http::dpop::nonce(resp.headers()).is_some()
+		{
+			let limit = http::response_buffer_limit(&resp);
+			let (parts, body) = resp.into_parts();
+			let bytes = http::read_body_with_limit(body, limit)
+				.await
+				.map_err(BackendAuthError::credential_provider)?;
+			if serde_json::from_slice::<serde_json::Value>(&bytes)
+				.is_ok_and(|v| v["error"] == "use_dpop_nonce")
+			{
+				retried = true;
+				continue;
+			}
+			resp = ::http::Response::from_parts(parts, Body::from(bytes));
+		}
+		let limit = http::response_buffer_limit(&resp);
+		return decode_token_response(resp, limit, &sent_credentials).await;
+	}
 }
 
 async fn decode_token_response(
@@ -640,10 +710,17 @@ fn build_token_request_form(
 				ser.append_pair("requested_token_type", rtt.as_str());
 			}
 		},
-		RequestGrantType::JwtBearer => {
+		RequestGrantType::JwtBearer | RequestGrantType::JwtDpop => {
 			// RFC 7523 sends the incoming credential as assertion
 			ser
-				.append_pair("grant_type", GRANT_TYPE_JWT_BEARER)
+				.append_pair(
+					"grant_type",
+					if matches!(spec.grant_type, RequestGrantType::JwtDpop) {
+						"urn:ietf:params:oauth:grant-type:jwt-dpop"
+					} else {
+						GRANT_TYPE_JWT_BEARER
+					},
+				)
 				.append_pair("assertion", subject_token);
 		},
 		RequestGrantType::ClientCredentials => {

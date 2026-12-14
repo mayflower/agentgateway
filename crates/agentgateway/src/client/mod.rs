@@ -838,7 +838,77 @@ impl Client {
 		}
 	}
 
-	pub fn call(
+	pub async fn call(&self, call: Call) -> Result<http::Response, ProxyError> {
+		use crate::http::dpop::{Dpop, TokenProof};
+		if call.req.extensions().get::<Dpop>().is_none()
+			|| call.req.extensions().get::<TokenProof>().is_some()
+		{
+			return self.call_once(call).await;
+		}
+		Box::pin(self.call_resource(call)).await
+	}
+
+	async fn call_resource(&self, call: Call) -> Result<http::Response, ProxyError> {
+		use http_body::Body as _;
+		let limit = http::buffer_limit(&call.req);
+		let started = tokio::time::Instant::now();
+		let Call {
+			req,
+			target,
+			connection,
+			dynamic_backend,
+		} = call;
+		let (head, body) = req.into_parts();
+		// Do not buffer unknown-length streams or bodies above the configured limit.
+		let replayable =
+			body.is_end_stream() || body.size_hint().exact().is_some_and(|n| n <= limit as u64);
+		if !replayable {
+			let mut response = self
+				.call_once(Call {
+					req: http::Request::from_parts(head, body),
+					target,
+					connection,
+					dynamic_backend,
+				})
+				.await?;
+			response.headers_mut().remove("dpop-nonce");
+			return Ok(response);
+		}
+		let (body, state) = body.into_replay_parts();
+		let first = http::retry::ReplayBody::try_new(body, limit.min(usize::MAX - 1))
+			.expect("body fits replay limit");
+		let retry = first.clone();
+		let mut response = self
+			.call_once(Call {
+				req: http::Request::from_parts(head.clone(), state.wrap(http::RawBody::new(first))),
+				target: target.clone(),
+				connection: connection.clone(),
+				dynamic_backend,
+			})
+			.await?;
+		if crate::http::dpop::resource_challenge(&response) && retry.is_capped() == Some(false) {
+			drop(response);
+			let mut head = head;
+			if let Some(timeout) = head.extensions.get_mut::<BackendRequestTimeout>() {
+				timeout.0 = timeout
+					.0
+					.checked_sub(started.elapsed())
+					.ok_or(ProxyError::UpstreamCallTimeout)?;
+			}
+			response = self
+				.call_once(Call {
+					req: http::Request::from_parts(head, state.wrap(http::RawBody::new(retry))),
+					target,
+					connection,
+					dynamic_backend,
+				})
+				.await?;
+		}
+		response.headers_mut().remove("dpop-nonce");
+		Ok(response)
+	}
+
+	fn call_once(
 		&self,
 		call: Call,
 	) -> impl std::future::Future<Output = Result<http::Response, ProxyError>> + '_ {
@@ -892,6 +962,7 @@ impl Client {
 				req.headers_mut().remove(::http::header::HOST);
 			}
 			let version = req.version();
+			let dpop = crate::http::dpop::sign_backend(&mut req).map_err(ProxyError::Processing)?;
 			let transport_name = connection.transport.name();
 			if let Some(call) = upstream_call.as_mut() {
 				call.set_headers(req.headers());
@@ -1003,6 +1074,9 @@ impl Client {
 				duration = dur,
 			);
 			let mut resp = resp?;
+			if let Some(attempt) = dpop {
+				attempt.observe(resp.headers_mut());
+			}
 
 			if untraced {
 				event!(

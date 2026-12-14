@@ -13,7 +13,51 @@ forwarding the request:
 Each sub-example is self-contained with its own Keycloak stack. The stacks use
 the same ports (`7080`, `18080`), so run one example's stack at a time.
 
-## Inbound JWT and MCP authentication
+## DPoP (RFC 9449)
+
+The gateway can act as an OAuth client towards a backend and as a resource
+server for incoming requests. Configure each hop separately. Use HTTPS and
+the default Authorization header location. A proof covers one HTTP method
+and target URI. The gateway cannot reuse the caller's proof at the backend.
+
+### Token exchange and JWT bearer grants
+
+Set `dpop: true` in a standalone `backendAuth.oauthTokenExchange` policy.
+This example requests a DPoP-bound token using an RFC 7523 assertion.
+Omit `grantType` for RFC 8693 token exchange.
+
+```yaml
+backendAuth:
+  oauthTokenExchange:
+    host: https://id.example.org/token
+    grantType: jwtBearer
+    resources: [https://tasks.example.org/api]
+    scopes: [tasks.read]
+    dpop: true
+```
+
+The gateway generates an ES256 signing key in memory per policy and keeps it
+with the token cache. It requires a final `token_type` of `DPoP`. Each backend
+request gets a fresh proof covering the access token hash and the effective
+request method and URI after rewriting, excluding query and fragment.
+
+The gateway retries one explicit `use_dpop_nonce` challenge at the token
+endpoint. It stores nonces separately for each token endpoint and resource
+origin, including values supplied with successful responses. On a resource
+401 with a DPoP `use_dpop_nonce` challenge and a valid `DPoP-Nonce`, the
+gateway signs one more attempt if the body is replayable. Unknown-length
+streams and requests above the configured buffer limit are never retried by
+this mechanism. The backend must verify the proof and token binding.
+
+### Cross App Access
+
+Set `dpop: true` inside [backendAuth.crossAppAccess](../traffic-cross-app-access/README.md).
+Both servers must support the [ID-JAG key binding extension](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-identity-assertion-authz-grant-06#section-9.11.1).
+The gateway checks the assertion's `cnf.jkt` and uses the same key with the
+[JWT-DPoP grant](https://datatracker.ietf.org/doc/html/draft-parecki-oauth-jwt-dpop-grant-02)
+at the resource authorization server. Both extensions are Internet-Drafts.
+
+### Inbound JWT and MCP authentication
 
 Use strict mode and set `jwtValidationOptions.requireDpop` under `jwtAuth`
 or `mcpAuthentication` to require DPoP for an issuer.

@@ -1,11 +1,62 @@
+//! RFC 9449 proofs. A policy and its token cache share a process-local signing key.
+use std::sync::{Arc, OnceLock};
+
 use anyhow::{Context, ensure};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD as B64;
-use http::Uri;
+use http::{HeaderValue, Uri};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::crypto::digest::sha256;
 use crate::http::Request;
+
+#[derive(Clone)]
+pub(crate) struct Dpop {
+	key: Arc<OnceLock<SigningKey>>,
+	nonces: Arc<quick_cache::sync::Cache<NonceScope, String>>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum NonceScope {
+	TokenEndpoint(String),
+	ResourceOrigin(String),
+}
+
+impl Default for Dpop {
+	fn default() -> Self {
+		Self {
+			key: Default::default(),
+			nonces: Arc::new(quick_cache::sync::Cache::new(64)),
+		}
+	}
+}
+
+pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+	d: D,
+) -> Result<Option<Dpop>, D::Error> {
+	Ok(bool::deserialize(d)?.then(Dpop::default))
+}
+
+pub(crate) fn serialize<S: serde::Serializer>(
+	value: &Option<Dpop>,
+	s: S,
+) -> Result<S::Ok, S::Error> {
+	s.serialize_bool(value.is_some())
+}
+
+impl std::fmt::Debug for Dpop {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("Dpop")
+	}
+}
+
+struct SigningKey {
+	pair: EcdsaKeyPair,
+	jwk: PublicKey,
+}
 
 #[derive(Serialize, Deserialize)]
 struct PublicKey {
@@ -57,6 +108,170 @@ fn target(uri: &Uri) -> anyhow::Result<url::Url> {
 		}
 	}
 	Ok(url::Url::parse(&format!("{scheme}://{authority}{path}"))?)
+}
+
+impl Dpop {
+	pub fn validate(&self) -> anyhow::Result<()> {
+		self.key()?;
+		Ok(())
+	}
+
+	fn key(&self) -> anyhow::Result<&SigningKey> {
+		if let Some(key) = self.key.get() {
+			return Ok(key);
+		}
+		let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
+			.map_err(|_| anyhow::anyhow!("could not generate DPoP key"))?;
+		let point = pair.public_key().as_ref();
+		let jwk = PublicKey {
+			crv: "P-256".into(),
+			kty: "EC".into(),
+			x: B64.encode(&point[1..33]),
+			y: B64.encode(&point[33..]),
+		};
+		Ok(self.key.get_or_init(|| SigningKey { pair, jwk }))
+	}
+
+	pub fn thumbprint(&self) -> anyhow::Result<String> {
+		Ok(self.key()?.jwk.thumbprint())
+	}
+
+	pub fn proof(
+		&self,
+		method: &str,
+		uri: &str,
+		access: Option<&str>,
+		nonce: Option<&str>,
+	) -> anyhow::Result<HeaderValue> {
+		let key = self.key()?;
+		let header = json!({"typ":"dpop+jwt","alg":"ES256","jwk":key.jwk});
+		let mut claims = json!({"htm":method, "htu":uri, "iat":jsonwebtoken::get_current_timestamp(), "jti":uuid::Uuid::new_v4().to_string()});
+		if let Some(token) = access {
+			claims["ath"] = hash(token).into();
+		}
+		if let Some(value) = nonce {
+			claims["nonce"] = value.into();
+		}
+		let input = format!(
+			"{}.{}",
+			B64.encode(header.to_string()),
+			B64.encode(claims.to_string())
+		);
+		let signature = key
+			.pair
+			.sign(&SystemRandom::new(), input.as_bytes())
+			.map_err(|_| anyhow::anyhow!("could not sign DPoP proof"))?;
+		let mut proof = HeaderValue::try_from(format!("{input}.{}", B64.encode(signature.as_ref())))?;
+		proof.set_sensitive(true);
+		Ok(proof)
+	}
+}
+
+// Token endpoint calls also carry a handle for redacting reflected proofs.
+#[derive(Clone, Default)]
+pub(crate) struct TokenProof(pub Arc<OnceLock<HeaderValue>>);
+
+pub(crate) struct Attempt {
+	config: Dpop,
+	scope: NonceScope,
+}
+
+pub(crate) fn nonce(headers: &http::HeaderMap) -> Option<&str> {
+	let mut values = headers.get_all("dpop-nonce").iter();
+	let v = values.next()?.to_str().ok()?;
+	(values.next().is_none()
+		&& !v.is_empty()
+		&& v.len() <= 4096
+		&& v.bytes().all(|c| matches!(c,0x21|0x23..=0x5b|0x5d..=0x7e)))
+	.then_some(v)
+}
+
+impl Attempt {
+	pub fn observe(&self, headers: &mut http::HeaderMap) {
+		if let Some(value) = nonce(headers) {
+			self
+				.config
+				.nonces
+				.insert(self.scope.clone(), value.to_owned());
+		}
+	}
+}
+
+// Only an explicit DPoP challenge permits repeating a resource call.
+// Commas in quoted parameter values do not separate challenges.
+pub(crate) fn resource_challenge(resp: &crate::http::Response) -> bool {
+	if resp.status() != http::StatusCode::UNAUTHORIZED || nonce(resp.headers()).is_none() {
+		return false;
+	}
+	resp
+		.headers()
+		.get_all(http::header::WWW_AUTHENTICATE)
+		.iter()
+		.filter_map(|v| v.to_str().ok())
+		.any(|line| {
+			let (mut quoted, mut escaped, mut dpop) = (false, false, false);
+			for part in line.split(|c| {
+				if escaped {
+					escaped = false;
+				} else if quoted && c == '\\' {
+					escaped = true;
+				} else if c == '"' {
+					quoted = !quoted;
+				}
+				c == ',' && !quoted
+			}) {
+				let part = part.trim();
+				let mut param = part;
+				if let Some((scheme, rest)) = part.split_once(char::is_whitespace)
+					&& !rest.trim_start().starts_with('=')
+					&& !scheme.contains('=')
+				{
+					dpop = scheme.eq_ignore_ascii_case("DPoP");
+					param = rest.trim_start();
+				} else if !part.contains('=') {
+					dpop = false;
+				}
+				if dpop
+					&& let Some((name, value)) = param.split_once('=')
+					&& name.trim().eq_ignore_ascii_case("error")
+					&& matches!(value.trim(), "use_dpop_nonce" | r#""use_dpop_nonce""#)
+				{
+					return true;
+				}
+			}
+			false
+		})
+}
+
+// Called after the transport has finalized the scheme and authority.
+pub(crate) fn sign_backend(req: &mut Request) -> anyhow::Result<Option<Attempt>> {
+	let Some(config) = req.extensions_mut().remove::<Dpop>() else {
+		return Ok(None);
+	};
+	let token = req.extensions_mut().remove::<TokenProof>();
+	let access = if token.is_some() {
+		None
+	} else {
+		Some(authorization(req).context("missing DPoP access token")?)
+	};
+	let uri = target(req.uri())?;
+	let scope = if token.is_some() {
+		NonceScope::TokenEndpoint(uri.to_string())
+	} else {
+		NonceScope::ResourceOrigin(uri.origin().ascii_serialization())
+	};
+	let nonce = config.nonces.get(&scope);
+	let proof = config.proof(
+		req.method().as_str(),
+		uri.as_str(),
+		access,
+		nonce.as_deref(),
+	)?;
+	if let Some(handle) = &token {
+		let _ = handle.0.set(proof.clone());
+	}
+	req.headers_mut().insert("dpop", proof);
+	Ok(Some(Attempt { config, scope }))
 }
 
 #[derive(Deserialize)]
@@ -246,6 +461,31 @@ fn dpop_rfc9449_figure_13() {
 }
 
 #[test]
+fn dpop_challenge_requires_an_explicit_resource_nonce() {
+	for (value, expected) in [
+		(r#"Bearer error="use_dpop_nonce""#, false),
+		(
+			r#"DPoP error="invalid_token", Bearer error="use_dpop_nonce""#,
+			false,
+		),
+		(
+			r#"DPoP error_description="retry, error=use_dpop_nonce, later""#,
+			false,
+		),
+		(r#"Bearer realm="other", DPoP error="use_dpop_nonce""#, true),
+		("dpop error = use_dpop_nonce", true),
+	] {
+		let resp = http::Response::builder()
+			.status(401)
+			.header("dpop-nonce", "nonce")
+			.header("www-authenticate", value)
+			.body(crate::http::Body::empty())
+			.unwrap();
+		assert_eq!(resource_challenge(&resp), expected, "{value}");
+	}
+}
+
+#[test]
 fn dpop_and_metadata_share_trusted_external_scheme() {
 	use crate::http::oauth::{original_uri, record_forwarded_scheme};
 	use crate::transport::stream::TCPConnectionInfo;
@@ -276,82 +516,5 @@ fn dpop_and_metadata_share_trusted_external_scheme() {
 		record_forwarded_scheme(&mut req, &["192.0.2.0/24".parse().unwrap()]);
 		assert_eq!(original_uri(&req) == url, ok);
 		assert_eq!(verify(&mut req, &key).is_ok(), ok);
-	}
-}
-
-#[cfg(test)]
-pub(crate) use signing::Dpop;
-
-#[cfg(test)]
-mod signing {
-	use aws_lc_rs::rand::SystemRandom;
-	use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-	use http::HeaderValue;
-	use serde_json::json;
-	use std::sync::{Arc, OnceLock};
-
-	use super::{B64, PublicKey, hash};
-	use base64::Engine;
-
-	#[derive(Default)]
-	pub(crate) struct Dpop {
-		key: Arc<OnceLock<SigningKey>>,
-	}
-
-	struct SigningKey {
-		pair: EcdsaKeyPair,
-		jwk: PublicKey,
-	}
-
-	impl Dpop {
-		fn key(&self) -> anyhow::Result<&SigningKey> {
-			if let Some(key) = self.key.get() {
-				return Ok(key);
-			}
-			let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
-				.map_err(|_| anyhow::anyhow!("could not generate DPoP key"))?;
-			let point = pair.public_key().as_ref();
-			let jwk = PublicKey {
-				crv: "P-256".into(),
-				kty: "EC".into(),
-				x: B64.encode(&point[1..33]),
-				y: B64.encode(&point[33..]),
-			};
-			Ok(self.key.get_or_init(|| SigningKey { pair, jwk }))
-		}
-
-		pub fn thumbprint(&self) -> anyhow::Result<String> {
-			Ok(self.key()?.jwk.thumbprint())
-		}
-
-		pub fn proof(
-			&self,
-			method: &str,
-			uri: &str,
-			access: Option<&str>,
-			nonce: Option<&str>,
-		) -> anyhow::Result<HeaderValue> {
-			let key = self.key()?;
-			let header = json!({"typ":"dpop+jwt","alg":"ES256","jwk":key.jwk});
-			let mut claims = json!({"htm":method, "htu":uri, "iat":jsonwebtoken::get_current_timestamp(), "jti":uuid::Uuid::new_v4().to_string()});
-			if let Some(token) = access {
-				claims["ath"] = hash(token).into();
-			}
-			if let Some(value) = nonce {
-				claims["nonce"] = value.into();
-			}
-			let input = format!(
-				"{}.{}",
-				B64.encode(header.to_string()),
-				B64.encode(claims.to_string())
-			);
-			let signature = key
-				.pair
-				.sign(&SystemRandom::new(), input.as_bytes())
-				.map_err(|_| anyhow::anyhow!("could not sign DPoP proof"))?;
-			let mut proof = HeaderValue::try_from(format!("{input}.{}", B64.encode(signature.as_ref())))?;
-			proof.set_sensitive(true);
-			Ok(proof)
-		}
 	}
 }

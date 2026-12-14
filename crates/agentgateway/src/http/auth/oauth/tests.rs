@@ -74,6 +74,7 @@ fn endpoint(mock: &MockServer) -> Arc<SimpleBackendReference> {
 
 fn base_auth(endpoint: Arc<SimpleBackendReference>) -> OAuthTokenExchangeAuth {
 	OAuthTokenExchangeAuth {
+		dpop: None,
 		target: SimpleBackendReferenceWithPoliciesAndPath {
 			target: SimpleBackendReferenceWithPolicies {
 				target: endpoint,
@@ -129,6 +130,7 @@ fn cross_app_access_config(
 	resource_as: Arc<SimpleBackendReference>,
 ) -> CrossAppAccessAuthConfig {
 	CrossAppAccessAuthConfig {
+		dpop: None,
 		identity_provider: cross_app_access_endpoint(idp),
 		resource_authorization_server: cross_app_access_endpoint(resource_as),
 		audience: "https://resource-as.example".into(),
@@ -5501,4 +5503,313 @@ fn incoming_request_with_bearer(token: &str) -> crate::http::Request {
 		.header(::http::header::AUTHORIZATION, format!("Bearer {token}"))
 		.body(Body::empty())
 		.unwrap()
+}
+
+fn dpop_config() -> crate::http::dpop::Dpop {
+	Default::default()
+}
+
+fn proof_part(value: &str, index: usize) -> Value {
+	serde_json::from_slice(
+		&BASE64_URL_SAFE_NO_PAD
+			.decode(value.split('.').nth(index).unwrap())
+			.unwrap(),
+	)
+	.unwrap()
+}
+
+#[tokio::test]
+async fn dpop_wag_nonce_and_cached_access_token() {
+	let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(json!({
+		"access_token":"access", "token_type":"DPoP","expires_in":300
+	})))
+	.await;
+	Mock::given(method("POST"))
+		.respond_with(
+			ResponseTemplate::new(400)
+				.insert_header("DPoP-Nonce", "challenge")
+				.set_body_json(json!({"error":"use_dpop_nonce"})),
+		)
+		.with_priority(1)
+		.up_to_n_times(1)
+		.mount(&mock)
+		.await;
+	let auth = OAuthTokenExchangeAuth {
+		grant_type: OAuthGrantType::JwtBearer,
+		dpop: Some(dpop_config()),
+		..base_auth(endpoint(&mock))
+	};
+	auth.validate_load().unwrap();
+	let client = policy_client();
+	let mut proofs = Vec::new();
+	for _ in 0..2 {
+		let token = fetch_token(&client, &auth, exchange_req("wag", TOKEN_TYPE_JWT))
+			.await
+			.unwrap();
+		let mut req = ::http::Request::builder()
+			.method("PATCH")
+			.uri("https://backend.example/final?x=y")
+			.body(Body::empty())
+			.unwrap();
+		auth
+			.insert_exchanged_token(&mut req, token.expose_secret())
+			.unwrap();
+		crate::http::dpop::sign_backend(&mut req).unwrap();
+		assert_eq!(req.headers()["authorization"], "DPoP access");
+		let proof = req.headers()["dpop"].to_str().unwrap();
+		let claims = proof_part(proof, 1);
+		assert_eq!(claims["htm"], "PATCH");
+		assert_eq!(claims["htu"], "https://backend.example/final");
+		assert_eq!(
+			claims["ath"],
+			BASE64_URL_SAFE_NO_PAD.encode(crate::crypto::digest::sha256(b"access"))
+		);
+		proofs.push(proof.to_owned());
+	}
+	let requests = mock.received_requests().await.unwrap();
+	assert_eq!(requests.len(), 2);
+	let first = requests[0].headers["dpop"].to_str().unwrap();
+	let second = requests[1].headers["dpop"].to_str().unwrap();
+	assert_eq!(proof_part(first, 1)["htu"], format!("{}/token", mock.uri()));
+	assert!(proof_part(first, 1).get("ath").is_none());
+	assert_eq!(proof_part(second, 1)["nonce"], "challenge");
+	assert_ne!(proof_part(first, 1)["jti"], proof_part(second, 1)["jti"]);
+	assert_ne!(
+		proof_part(&proofs[0], 1)["jti"],
+		proof_part(&proofs[1], 1)["jti"]
+	);
+	assert_eq!(
+		proof_part(first, 0)["jwk"],
+		proof_part(&proofs[0], 0)["jwk"]
+	);
+}
+
+#[tokio::test]
+async fn dpop_exchange_requires_token_type() {
+	for response in [token_body(), json!({"access_token":"opaque"})] {
+		let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(response)).await;
+		let auth = OAuthTokenExchangeAuth {
+			dpop: Some(dpop_config()),
+			..base_auth(endpoint(&mock))
+		};
+		let mut exchange = exchange_req("subject", TOKEN_TYPE_ACCESS);
+		exchange.actor = Some(("actor".to_string().into(), OAuthTokenType::Jwt));
+		assert!(
+			fetch_token(&policy_client(), &auth, exchange)
+				.await
+				.is_err()
+		);
+		assert_eq!(sent_form_params(&mock).await["actor_token"], "actor");
+	}
+}
+
+#[tokio::test]
+async fn dpop_cross_app_access_binds_both_legs() {
+	let config = dpop_config();
+	let assertion = jwt_with_claims(&json!({"cnf":{"jkt":config.thumbprint().unwrap()}}));
+	let idp = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(json!({
+		"access_token":assertion, "token_type":"N_A", "issued_token_type":TOKEN_TYPE_ID_JAG
+	})))
+	.await;
+	let resource = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(json!({
+		"access_token":"access","token_type":"DPoP"
+	})))
+	.await;
+	let mut policy = cross_app_access_config(endpoint(&idp), endpoint(&resource));
+	policy.dpop = Some(config);
+	let auth = CrossAppAccessAuth::from(policy);
+	auth.validate_load().unwrap();
+	let client = policy_client();
+	let result = fetch_token(
+		&client,
+		auth.oauth_token_exchange(),
+		exchange_req("user", TOKEN_TYPE_ID),
+	)
+	.await
+	.unwrap();
+	assert_eq!(result.expose_secret(), "access");
+	let form = sent_form_params(&resource).await;
+	assert_eq!(
+		form["grant_type"],
+		"urn:ietf:params:oauth:grant-type:jwt-dpop"
+	);
+	assert_eq!(form["assertion"], assertion);
+	let issuance = idp.received_requests().await.unwrap();
+	let redemption = resource.received_requests().await.unwrap();
+	let first = issuance[0].headers["dpop"].to_str().unwrap();
+	let second = redemption[0].headers["dpop"].to_str().unwrap();
+	assert_eq!(proof_part(first, 0)["jwk"], proof_part(second, 0)["jwk"]);
+	assert_eq!(
+		proof_part(second, 1)["htu"],
+		format!("{}/token", resource.uri())
+	);
+	assert_ne!(proof_part(first, 1)["jti"], proof_part(second, 1)["jti"]);
+	let other = dpop_config();
+	let mut wrong = cross_app_access_config(endpoint(&idp), endpoint(&resource));
+	wrong.dpop = Some(other);
+	let wrong = CrossAppAccessAuth::from(wrong);
+	assert!(
+		fetch_token(
+			&client,
+			wrong.oauth_token_exchange(),
+			exchange_req("user", TOKEN_TYPE_ID)
+		)
+		.await
+		.is_err()
+	);
+	assert_eq!(resource.received_requests().await.unwrap().len(), 1);
+}
+
+#[test]
+fn dpop_rejects_a_subject_bound_to_the_callers_key() {
+	let token = jwt_with_claims(&json!({"cnf":{"jkt":"caller"}}));
+	let req = incoming_request_with_bearer(&token);
+	let mut policy = base_auth(Arc::new(SimpleBackendReference::Invalid));
+	assert!(policy.build_exchange_request(&req).is_err());
+	policy.dpop = Some(dpop_config());
+	assert!(policy.build_exchange_request(&req).is_err());
+}
+
+#[test]
+fn dpop_boolean_policy() {
+	for enabled in [false, true] {
+		let auth: OAuthTokenExchangeAuth =
+			serde_json::from_value(json!({"host":"https://auth.example.com/token","dpop":enabled}))
+				.unwrap();
+		auth.validate_load().unwrap();
+		assert_eq!(auth.dpop.is_some(), enabled);
+		assert_eq!(
+			serde_json::to_value(auth).unwrap().get("dpop"),
+			enabled.then_some(&Value::Bool(true))
+		);
+	}
+}
+
+#[test]
+fn dpop_resource_nonce_scope() {
+	let config = dpop_config();
+	let mut headers = ::http::HeaderMap::new();
+	headers.insert("dpop-nonce", "next".parse().unwrap());
+	for (uri, expected) in [
+		("https://API.example:443/a/../%7Eme?foo=1", None),
+		("https://other.example/", None),
+		("https://api.example/~me", Some("next")),
+	] {
+		let mut req = ::http::Request::builder()
+			.uri(uri)
+			.header("authorization", "DPoP access")
+			.extension(config.clone())
+			.body(crate::http::Body::empty())
+			.unwrap();
+		let attempt = crate::http::dpop::sign_backend(&mut req).unwrap().unwrap();
+		let claims = proof_part(req.headers()["dpop"].to_str().unwrap(), 1);
+		assert_eq!(claims["nonce"].as_str(), expected);
+		if !uri.contains("other") {
+			assert_eq!(claims["htu"], "https://api.example/~me");
+		}
+		attempt.observe(&mut headers);
+		headers.clear();
+	}
+}
+
+#[tokio::test]
+async fn dpop_backend_retries_nonce_once_with_original_body() {
+	let mock =
+		mock_token_endpoint(ResponseTemplate::new(200).insert_header("dpop-nonce", "next")).await;
+	Mock::given(method("POST"))
+		.respond_with(
+			ResponseTemplate::new(401)
+				.insert_header(
+					"www-authenticate",
+					r#"DPoP algs="ES256", error="use_dpop_nonce""#,
+				)
+				.insert_header("dpop-nonce", "challenge"),
+		)
+		.with_priority(1)
+		.up_to_n_times(1)
+		.mount(&mock)
+		.await;
+	let inputs = crate::test_helpers::proxymock::setup_proxy_test("{}")
+		.unwrap()
+		.inputs();
+	let config = dpop_config();
+	for _ in 0..2 {
+		let req = ::http::Request::builder()
+			.method("POST")
+			.uri(format!("{}/token", mock.uri()))
+			.header("authorization", "DPoP access")
+			.extension(config.clone())
+			.body(Body::from("payload"))
+			.unwrap();
+		let resp = inputs.upstream.simple_call(req).await.unwrap();
+		assert_eq!(resp.status(), 200);
+		assert!(!resp.headers().contains_key("dpop-nonce"));
+	}
+	let requests = mock.received_requests().await.unwrap();
+	assert_eq!(requests.len(), 3);
+	let mut ids = std::collections::HashSet::new();
+	for (request, nonce) in requests.iter().zip([None, Some("challenge"), Some("next")]) {
+		assert_eq!(request.body, b"payload");
+		let claims = proof_part(request.headers["dpop"].to_str().unwrap(), 1);
+		assert_eq!(claims["nonce"].as_str(), nonce);
+		assert!(ids.insert(claims["jti"].as_str().unwrap().to_string()));
+	}
+}
+
+#[test]
+fn dpop_cross_app_endpoint_nonces_are_independent() {
+	use crate::http::dpop::{TokenProof, sign_backend};
+	let config = dpop_config();
+	for (url, expected, new) in [
+		("https://as.example/issue", None, Some("one")),
+		("https://as.example/redeem", None, Some("two")),
+		("https://other.example/token", None, Some("three")),
+		("https://as.example/issue", Some("one"), None),
+		("https://as.example/redeem", Some("two"), None),
+		("https://other.example/token", Some("three"), None),
+	] {
+		let mut req = ::http::Request::builder()
+			.method("POST")
+			.uri(url)
+			.extension(config.clone())
+			.extension(TokenProof::default())
+			.body(Body::empty())
+			.unwrap();
+		let attempt = sign_backend(&mut req).unwrap().unwrap();
+		assert_eq!(
+			proof_part(req.headers()["dpop"].to_str().unwrap(), 1)["nonce"].as_str(),
+			expected
+		);
+		if let Some(n) = new {
+			let mut h = ::http::HeaderMap::new();
+			h.insert("dpop-nonce", n.parse().unwrap());
+			attempt.observe(&mut h);
+		}
+	}
+}
+
+#[tokio::test]
+async fn dpop_backend_does_not_loop_or_retry_streams() {
+	let mock = mock_token_endpoint(
+		ResponseTemplate::new(401)
+			.insert_header("www-authenticate", r#"DPoP error="use_dpop_nonce""#)
+			.insert_header("dpop-nonce", "nonce"),
+	)
+	.await;
+	let inputs = crate::test_helpers::proxymock::setup_proxy_test("{}")
+		.unwrap()
+		.inputs();
+	let stream = Body::from_stream(futures::stream::iter([Ok::<_, std::io::Error>("payload")]));
+	for (body, count) in [(stream, 1), (Body::from("payload"), 3)] {
+		let req = ::http::Request::builder()
+			.method("POST")
+			.uri(format!("{}/token", mock.uri()))
+			.header("authorization", "DPoP access")
+			.extension(dpop_config())
+			.body(body)
+			.unwrap();
+		let resp = inputs.upstream.simple_call(req).await.unwrap();
+		assert_eq!(resp.status(), 401);
+		assert_eq!(mock.received_requests().await.unwrap().len(), count);
+	}
 }
