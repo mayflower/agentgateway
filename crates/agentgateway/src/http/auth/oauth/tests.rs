@@ -5509,13 +5509,19 @@ fn dpop_config() -> crate::http::dpop::Dpop {
 	Default::default()
 }
 
-fn proof_part(value: &str, index: usize) -> Value {
-	serde_json::from_slice(
-		&BASE64_URL_SAFE_NO_PAD
-			.decode(value.split('.').nth(index).unwrap())
-			.unwrap(),
+fn verified_proof(value: &str) -> (String, Value) {
+	use jsonwebtoken::jwk::ThumbprintHash;
+	use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+	let header = decode_header(value).unwrap();
+	assert_eq!(header.typ.as_deref(), Some("dpop+jwt"));
+	let jwk = header.jwk.unwrap();
+	let mut validation = Validation::new(Algorithm::ES256);
+	validation.required_spec_claims.clear();
+	let proof = decode::<Value>(value, &DecodingKey::from_jwk(&jwk).unwrap(), &validation).unwrap();
+	(
+		jwk.thumbprint(ThumbprintHash::SHA256).unwrap(),
+		proof.claims,
 	)
-	.unwrap()
 }
 
 #[tokio::test]
@@ -5556,8 +5562,10 @@ async fn dpop_wag_nonce_and_cached_access_token() {
 			.unwrap();
 		crate::http::dpop::sign_backend(&mut req).unwrap();
 		assert_eq!(req.headers()["authorization"], "DPoP access");
+		assert!(req.headers()["dpop"].is_sensitive());
+		assert!(req.headers()["authorization"].is_sensitive());
 		let proof = req.headers()["dpop"].to_str().unwrap();
-		let claims = proof_part(proof, 1);
+		let claims = verified_proof(proof).1;
 		assert_eq!(claims["htm"], "PATCH");
 		assert_eq!(claims["htu"], "https://backend.example/final");
 		assert_eq!(
@@ -5570,18 +5578,21 @@ async fn dpop_wag_nonce_and_cached_access_token() {
 	assert_eq!(requests.len(), 2);
 	let first = requests[0].headers["dpop"].to_str().unwrap();
 	let second = requests[1].headers["dpop"].to_str().unwrap();
-	assert_eq!(proof_part(first, 1)["htu"], format!("{}/token", mock.uri()));
-	assert!(proof_part(first, 1).get("ath").is_none());
-	assert_eq!(proof_part(second, 1)["nonce"], "challenge");
-	assert_ne!(proof_part(first, 1)["jti"], proof_part(second, 1)["jti"]);
-	assert_ne!(
-		proof_part(&proofs[0], 1)["jti"],
-		proof_part(&proofs[1], 1)["jti"]
-	);
 	assert_eq!(
-		proof_part(first, 0)["jwk"],
-		proof_part(&proofs[0], 0)["jwk"]
+		verified_proof(first).1["htu"],
+		format!("{}/token", mock.uri())
 	);
+	assert!(verified_proof(first).1.get("ath").is_none());
+	assert_eq!(verified_proof(second).1["nonce"], "challenge");
+	assert_ne!(
+		verified_proof(first).1["jti"],
+		verified_proof(second).1["jti"]
+	);
+	assert_ne!(
+		verified_proof(&proofs[0]).1["jti"],
+		verified_proof(&proofs[1]).1["jti"]
+	);
+	assert_eq!(verified_proof(first).0, verified_proof(&proofs[0]).0);
 }
 
 #[tokio::test]
@@ -5606,6 +5617,7 @@ async fn dpop_exchange_requires_token_type() {
 #[tokio::test]
 async fn dpop_cross_app_access_binds_both_legs() {
 	let config = dpop_config();
+	let expected_jkt = config.thumbprint().unwrap();
 	let assertion = jwt_with_claims(&json!({"cnf":{"jkt":config.thumbprint().unwrap()}}));
 	let idp = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(json!({
 		"access_token":assertion, "token_type":"N_A", "issued_token_type":TOKEN_TYPE_ID_JAG
@@ -5638,12 +5650,25 @@ async fn dpop_cross_app_access_binds_both_legs() {
 	let redemption = resource.received_requests().await.unwrap();
 	let first = issuance[0].headers["dpop"].to_str().unwrap();
 	let second = redemption[0].headers["dpop"].to_str().unwrap();
-	assert_eq!(proof_part(first, 0)["jwk"], proof_part(second, 0)["jwk"]);
+	assert_eq!(verified_proof(first).0, expected_jkt);
 	assert_eq!(
-		proof_part(second, 1)["htu"],
+		verified_proof(first).1["htu"],
+		format!("{}/token", idp.uri())
+	);
+	for proof in [first, second] {
+		let claims = verified_proof(proof).1;
+		assert_eq!(claims["htm"], "POST");
+		assert!(claims.get("ath").is_none());
+	}
+	assert_eq!(verified_proof(first).0, verified_proof(second).0);
+	assert_eq!(
+		verified_proof(second).1["htu"],
 		format!("{}/token", resource.uri())
 	);
-	assert_ne!(proof_part(first, 1)["jti"], proof_part(second, 1)["jti"]);
+	assert_ne!(
+		verified_proof(first).1["jti"],
+		verified_proof(second).1["jti"]
+	);
 	let other = dpop_config();
 	let mut wrong = cross_app_access_config(endpoint(&idp), endpoint(&resource));
 	wrong.dpop = Some(other);
@@ -5702,7 +5727,7 @@ fn dpop_resource_nonce_scope() {
 			.body(crate::http::Body::empty())
 			.unwrap();
 		let attempt = crate::http::dpop::sign_backend(&mut req).unwrap().unwrap();
-		let claims = proof_part(req.headers()["dpop"].to_str().unwrap(), 1);
+		let claims = verified_proof(req.headers()["dpop"].to_str().unwrap()).1;
 		assert_eq!(claims["nonce"].as_str(), expected);
 		if !uri.contains("other") {
 			assert_eq!(claims["htu"], "https://api.example/~me");
@@ -5750,7 +5775,7 @@ async fn dpop_backend_retries_nonce_once_with_original_body() {
 	let mut ids = std::collections::HashSet::new();
 	for (request, nonce) in requests.iter().zip([None, Some("challenge"), Some("next")]) {
 		assert_eq!(request.body, b"payload");
-		let claims = proof_part(request.headers["dpop"].to_str().unwrap(), 1);
+		let claims = verified_proof(request.headers["dpop"].to_str().unwrap()).1;
 		assert_eq!(claims["nonce"].as_str(), nonce);
 		assert!(ids.insert(claims["jti"].as_str().unwrap().to_string()));
 	}
@@ -5777,7 +5802,7 @@ fn dpop_cross_app_endpoint_nonces_are_independent() {
 			.unwrap();
 		let attempt = sign_backend(&mut req).unwrap().unwrap();
 		assert_eq!(
-			proof_part(req.headers()["dpop"].to_str().unwrap(), 1)["nonce"].as_str(),
+			verified_proof(req.headers()["dpop"].to_str().unwrap()).1["nonce"].as_str(),
 			expected
 		);
 		if let Some(n) = new {
@@ -5811,5 +5836,102 @@ async fn dpop_backend_does_not_loop_or_retry_streams() {
 		let resp = inputs.upstream.simple_call(req).await.unwrap();
 		assert_eq!(resp.status(), 401);
 		assert_eq!(mock.received_requests().await.unwrap().len(), count);
+	}
+}
+
+#[tokio::test]
+async fn dpop_gateway_verifies_rewritten_requests_and_cache_hits() {
+	use crate::proxy::request_builder::RequestBuilder;
+	use crate::test_helpers::proxymock::{BIND_KEY, base_gateway};
+	let issuer = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(json!({
+		"access_token":"issued","token_type":"DPoP","expires_in":300
+	})))
+	.await;
+	Mock::given(method("POST"))
+		.respond_with(
+			ResponseTemplate::new(400)
+				.insert_header("dpop-nonce", "as-nonce")
+				.set_body_json(json!({"error":"use_dpop_nonce"})),
+		)
+		.with_priority(1)
+		.up_to_n_times(1)
+		.mount(&issuer)
+		.await;
+	let resource = MockServer::start().await;
+	Mock::given(method("PATCH"))
+		.respond_with(
+			ResponseTemplate::new(401)
+				.insert_header("www-authenticate", r#"DPoP error="use_dpop_nonce""#)
+				.insert_header("dpop-nonce", "resource-nonce"),
+		)
+		.with_priority(1)
+		.up_to_n_times(1)
+		.mount(&resource)
+		.await;
+	Mock::given(method("PATCH"))
+		.respond_with(ResponseTemplate::new(200).insert_header("dpop-nonce", "next"))
+		.mount(&resource)
+		.await;
+	let mut gateway = base_gateway(&resource);
+	gateway.attach_route_policy(json!({"urlRewrite":{"path":{"full":"/final"},"authority":{"full":"service.example:8888"}},"timeout":{"requestTimeout":"10s"}})).await;
+	gateway
+		.attached_backend_policy(
+			resource.address(),
+			json!({"backendAuth":{"oauthTokenExchange":{
+				"host":issuer.address().to_string(),"path":"/token","dpop":true,"audiences":["service"]
+			}}}),
+		)
+		.await;
+	let io = gateway.serve_http(BIND_KEY);
+	for _ in 0..2 {
+		let response = RequestBuilder::new(
+			::http::Method::PATCH,
+			"http://client.example/original?keep=1",
+		)
+		.header("authorization", "Bearer user")
+		.header("dpop", "incoming")
+		.body(Body::from("payload"))
+		.send(io.clone())
+		.await
+		.unwrap();
+		assert_eq!(response.status(), 200);
+		assert!(!response.headers().contains_key("dpop-nonce"));
+	}
+	let tokens = issuer.received_requests().await.unwrap();
+	let resources = resource.received_requests().await.unwrap();
+	assert_eq!(tokens.len(), 2);
+	assert_eq!(resources.len(), 3);
+	let mut ids = std::collections::HashSet::new();
+	let key = verified_proof(tokens[0].headers["dpop"].to_str().unwrap()).0;
+	for (req, nonce) in tokens.iter().chain(&resources).zip([
+		None,
+		Some("as-nonce"),
+		None,
+		Some("resource-nonce"),
+		Some("next"),
+	]) {
+		let (jkt, claims) = verified_proof(req.headers["dpop"].to_str().unwrap());
+		assert_eq!(key, jkt);
+		assert!(ids.insert(claims["jti"].as_str().unwrap().to_owned()));
+		assert_eq!(claims["nonce"].as_str(), nonce);
+		assert_eq!(claims["htm"], req.method.as_str());
+		let host = req.headers["host"].to_str().unwrap();
+		assert_eq!(
+			claims["htu"],
+			format!("{}://{host}{}", req.url.scheme(), req.url.path())
+		);
+		if req.method == ::http::Method::PATCH {
+			assert_eq!(host, "service.example:8888");
+			assert_eq!(req.url.path(), "/final");
+			assert_eq!(req.url.query(), Some("keep=1"));
+			assert_eq!(req.body, b"payload");
+			assert_eq!(req.headers["authorization"], "DPoP issued");
+			assert_eq!(
+				claims["ath"],
+				BASE64_URL_SAFE_NO_PAD.encode(crate::crypto::digest::sha256(b"issued"))
+			);
+		} else {
+			assert!(claims.get("ath").is_none());
+		}
 	}
 }
