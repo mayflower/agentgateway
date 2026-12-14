@@ -7,6 +7,7 @@ pub mod buffer;
 pub mod bufferbody;
 pub mod concurrencylimit;
 pub mod delay;
+pub(crate) mod dpop;
 pub mod jwt;
 pub mod localratelimit;
 pub mod retry;
@@ -48,6 +49,7 @@ pub use agent_policy_cors as cors;
 pub(crate) fn mark_sensitive_headers(req: &mut Request, configured: &[HeaderName]) {
 	for (name, value) in req.headers_mut() {
 		if name == header::AUTHORIZATION
+			|| name == "dpop"
 			|| name == header::PROXY_AUTHORIZATION
 			|| configured.contains(name)
 		{

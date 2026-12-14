@@ -6,6 +6,56 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::{apply, schema};
 
+// Resolve once at ingress, before any policy can change request headers.
+#[derive(Clone)]
+pub(crate) struct ForwardedScheme(pub http::uri::Scheme);
+
+pub(crate) fn record_forwarded_scheme(req: &mut crate::http::Request, trusted: &[ipnet::IpNet]) {
+	if trusted.is_empty() {
+		return;
+	}
+	let Some(tcp) = req
+		.extensions()
+		.get::<crate::transport::stream::TCPConnectionInfo>()
+	else {
+		return;
+	};
+	let peer = tcp
+		.raw_peer_addr
+		.unwrap_or(tcp.peer_addr)
+		.ip()
+		.to_canonical();
+	if !trusted.iter().any(|net| net.contains(&peer)) {
+		return;
+	}
+	let mut values = req.headers().get_all("x-forwarded-proto").iter();
+	if let Some(value) = values.next().and_then(|v| v.to_str().ok())
+		&& values.next().is_none()
+		&& let Ok(scheme) = value
+			.trim()
+			.to_ascii_lowercase()
+			.parse::<http::uri::Scheme>()
+		&& (scheme == http::uri::Scheme::HTTP || scheme == http::uri::Scheme::HTTPS)
+	{
+		req.extensions_mut().insert(ForwardedScheme(scheme));
+	}
+}
+
+pub(crate) fn original_uri(req: &crate::http::Request) -> http::Uri {
+	let uri = req
+		.extensions()
+		.get::<crate::http::filters::OriginalUrl>()
+		.map_or(req.uri(), |url| &url.0);
+	if let Some(ForwardedScheme(scheme)) = req.extensions().get::<ForwardedScheme>() {
+		let mut parts = uri.clone().into_parts();
+		parts.scheme = Some(scheme.clone());
+		if let Ok(external) = http::Uri::from_parts(parts) {
+			return external;
+		}
+	}
+	uri.clone()
+}
+
 pub(crate) const GRANT_TYPE_TOKEN_EXCHANGE: &str =
 	"urn:ietf:params:oauth:grant-type:token-exchange";
 pub(crate) const GRANT_TYPE_JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
