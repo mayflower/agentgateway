@@ -281,6 +281,7 @@ for (const [mode, description] of [
 	test(`JWT DPoP in ${mode} mode`, async ({ page }) => {
 		const config = emptyConfig();
 		const auth = {
+			preserveToken: true,
 			mode,
 			issuer: 'https://id.example.com',
 			jwks: { url: 'https://id.example.com/keys' },
