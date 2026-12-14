@@ -94,3 +94,18 @@ Proof verification supports ES256 and accepts issuance times up to 120 seconds
 in the past or 60 seconds in the future. Replay tracking is process-local
 and rejects new proofs when full. Replicas and restarts do not share this
 state. The gateway does not issue resource nonces.
+
+### Kubernetes
+
+Upgrade the CRDs, controller and proxy together. In an `AgentgatewayPolicy`,
+set the applicable boolean fields to `true`. All default to `false`.
+
+| Policy | Field |
+| --- | --- |
+| Token exchange | `spec.backend.auth.oauthTokenExchange.dpop` |
+| Cross App Access | `spec.backend.auth.crossAppAccess.dpop` |
+| JWT provider | `spec.traffic.jwtAuthentication.providers[].validation.requireDpop` |
+| MCP | `spec.backend.mcp.authentication.validation.requireDpop` |
+
+For a managed gateway, set `spec.rawConfig.config.oauthTrustedProxies`
+on its `AgentgatewayParameters` when TLS terminates at a trusted proxy.

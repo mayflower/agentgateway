@@ -566,7 +566,7 @@ fn mcp_authentication_from_proto(
 		.jwt_validation_options
 		.as_ref()
 		.map(|vo| http::jwt::JWTValidationOptions {
-			require_dpop: false,
+			require_dpop: vo.require_dpop,
 			required_claims: vo.required_claims.iter().cloned().collect(),
 		})
 		.unwrap_or_default();
@@ -3151,6 +3151,12 @@ fn traffic_policy_from_proto(
 				tps::jwt::Mode::Strict => http::jwt::Mode::Strict,
 				tps::jwt::Mode::Permissive => http::jwt::Mode::Permissive,
 			};
+			let location = authorization_location(
+				diagnostics,
+				"jwtAuthentication.authorizationLocation.expression",
+				jwt.authorization_location.as_ref(),
+				http::auth::AuthorizationLocation::bearer_header(),
+			)?;
 			let providers = jwt
 				.providers
 				.iter()
@@ -3172,10 +3178,13 @@ fn traffic_policy_from_proto(
 						.jwt_validation_options
 						.as_ref()
 						.map(|vo| http::jwt::JWTValidationOptions {
-							require_dpop: false,
+							require_dpop: vo.require_dpop,
 							required_claims: vo.required_claims.iter().cloned().collect(),
 						})
 						.unwrap_or_default();
+					jwt_validation_options
+						.validate_location(&location)
+						.map_err(|e| ProtoError::Generic(e.to_string()))?;
 					Ok(jwt_provider_from_inline_jwks_or_warn(
 						diagnostics,
 						"JWT policy",
@@ -3189,17 +3198,7 @@ fn traffic_policy_from_proto(
 				.into_iter()
 				.flatten()
 				.collect();
-			let jwt_auth = http::jwt::Jwt::from_providers(
-				providers,
-				mode,
-				authorization_location(
-					diagnostics,
-					"jwtAuthentication.authorizationLocation.expression",
-					jwt.authorization_location.as_ref(),
-					http::auth::AuthorizationLocation::bearer_header(),
-				)?,
-				jwt.preserve_token,
-			);
+			let jwt_auth = http::jwt::Jwt::from_providers(providers, mode, location, jwt.preserve_token);
 			let mcp = match &jwt.mcp {
 				Some(mcp) => {
 					if jwt.providers.len() != 1 {
@@ -5869,6 +5868,39 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgltxBTVDLg7C6vE1T
 			);
 		}
 		Ok(())
+	}
+
+	#[test]
+	fn jwt_rejects_required_dpop_with_custom_location() {
+		use proto::agent::{authorization_location, traffic_policy_spec as tps};
+
+		let spec = proto::agent::TrafficPolicySpec {
+			kind: Some(tps::Kind::Jwt(tps::Jwt {
+				authorization_location: Some(proto::agent::AuthorizationLocation {
+					kind: Some(authorization_location::Kind::Cookie(
+						authorization_location::Cookie {
+							name: "token".into(),
+						},
+					)),
+				}),
+				providers: vec![tps::JwtProvider {
+					jwks_source: Some(tps::jwt_provider::JwksSource::Inline(
+						r#"{"keys":[]}"#.into(),
+					)),
+					jwt_validation_options: Some(proto::agent::JwtValidationOptions {
+						require_dpop: true,
+						..Default::default()
+					}),
+					..Default::default()
+				}],
+				..Default::default()
+			})),
+			..Default::default()
+		};
+		assert!(matches!(
+			traffic_policy_from_proto(&spec, None, &mut Diagnostics::default()),
+			Err(ProtoError::Generic(msg)) if msg.contains("requireDpop")
+		));
 	}
 
 	#[tokio::test]

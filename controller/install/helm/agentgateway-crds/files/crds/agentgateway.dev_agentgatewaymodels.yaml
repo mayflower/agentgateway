@@ -1592,6 +1592,10 @@ spec:
                                 || (has(self.method) && self.method == 'ClientSecretPost')
                             - message: assertionAudience is required when using privateKeyJwt
                               rule: '!has(self.privateKeyJwt) || has(self.privateKeyJwt.assertionAudience)'
+                          dpop:
+                            description: Request DPoP-bound access tokens and sign
+                              backend requests with RFC 9449 proofs.
+                            type: boolean
                           grantType:
                             description: RFC followed by the request. Defaults to
                               TokenExchange (RFC 8693).

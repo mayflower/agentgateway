@@ -139,10 +139,14 @@ func TestBuildOAuthTokenExchangeURL(t *testing.T) {
 	ctx := oauthTestPolicyCtx(t)
 
 	oauth, err := BuildOAuthTokenExchange(ctx, &agentgateway.OAuthTokenExchange{
-		URL: new(agentgateway.LongString("https://auth.example.com:9443/oauth/token")),
+		DPoP: true,
+		URL:  new(agentgateway.LongString("https://auth.example.com:9443/oauth/token")),
 	}, "default", nil)
 	if err != nil {
 		t.Fatalf("BuildOAuthTokenExchange() error = %v, want nil", err)
+	}
+	if !oauth.GetDpop() {
+		t.Fatal("missing DPoP flag")
 	}
 	inline := oauth.GetTokenEndpoint().GetInline()
 	if inline.GetHostname() != "auth.example.com" || inline.GetPort() != 9443 {
@@ -153,6 +157,19 @@ func TestBuildOAuthTokenExchangeURL(t *testing.T) {
 	}
 	if got := oauth.GetInlinePolicies(); len(got) != 1 || got[0].GetBackendTls().GetHostname() != "auth.example.com" {
 		t.Fatalf("token endpoint inline policies = %+v, want TLS for auth.example.com", got)
+	}
+}
+
+func TestOAuthTokenExchangeDPoPExplicitDefaultLocation(t *testing.T) {
+	_, err := BuildOAuthTokenExchange(oauthTestPolicyCtx(t), &agentgateway.OAuthTokenExchange{
+		PolicyBackendEndpoint: oauthTokenEndpoint(),
+		DPoP:                  true,
+		Location: &agentgateway.AuthorizationLocation{
+			Header: &agentgateway.AuthorizationHeaderLocation{Name: "authorization", Prefix: new("Bearer ")},
+		},
+	}, "default", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -167,6 +184,7 @@ func TestBuildCrossAppAccess(t *testing.T) {
 	resourcePath := "/resource/token"
 
 	crossAppAccess, err := BuildCrossAppAccess(ctx, &agentgateway.CrossAppAccessAuth{
+		DPoP: true,
 		IdentityProvider: agentgateway.CrossAppAccessEndpoint{
 			PolicyBackendEndpoint: agentgateway.PolicyBackendEndpoint{
 				URL: new(agentgateway.LongString("https://idp.example.com/idp/token")),
@@ -190,6 +208,9 @@ func TestBuildCrossAppAccess(t *testing.T) {
 	}, "default")
 	if err != nil {
 		t.Fatalf("BuildCrossAppAccess() error = %v, want nil", err)
+	}
+	if !crossAppAccess.GetDpop() {
+		t.Fatal("missing DPoP flag")
 	}
 
 	if got := crossAppAccess.GetIdentityProvider().GetTokenEndpoint().GetInline().GetHostname(); got != "idp.example.com" {
@@ -524,6 +545,28 @@ func TestOAuthTokenExchangeRejectsUnsupportedConfigurations(t *testing.T) {
 		auth agentgateway.OAuthTokenExchange
 		want string
 	}{
+		{
+			name: "dpop-custom-header",
+			auth: agentgateway.OAuthTokenExchange{
+				PolicyBackendEndpoint: oauthTokenEndpoint(),
+				DPoP:                  true,
+				Location: &agentgateway.AuthorizationLocation{
+					Header: &agentgateway.AuthorizationHeaderLocation{Name: "X-Upstream-Token", Prefix: new("Bearer ")},
+				},
+			},
+			want: "dpop requires the default authorization location",
+		},
+		{
+			name: "dpop-custom-prefix",
+			auth: agentgateway.OAuthTokenExchange{
+				PolicyBackendEndpoint: oauthTokenEndpoint(),
+				DPoP:                  true,
+				Location: &agentgateway.AuthorizationLocation{
+					Header: &agentgateway.AuthorizationHeaderLocation{Name: "Authorization", Prefix: new("Basic ")},
+				},
+			},
+			want: "dpop requires the default authorization location",
+		},
 		{
 			name: "id-jag",
 			auth: agentgateway.OAuthTokenExchange{

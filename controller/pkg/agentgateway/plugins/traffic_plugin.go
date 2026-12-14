@@ -956,6 +956,12 @@ func processJWTAuthenticationPolicy(ctx PolicyCtx, jwt *agentgateway.JWTAuthenti
 		errs = append(errs, err)
 	}
 	for idx, pp := range jwt.Providers {
+		if pp.Validation != nil && pp.Validation.RequireDPoP && p.AuthorizationLocation != nil {
+			header := p.AuthorizationLocation.GetHeader()
+			if !strings.EqualFold(header.GetName(), "Authorization") || !strings.EqualFold(header.GetPrefix(), "Bearer ") {
+				errs = append(errs, fmt.Errorf("provider %d (issuer %q): requireDpop requires the default Authorization header with the \"Bearer \" prefix", idx, pp.Issuer))
+			}
+		}
 		jp := &api.TrafficPolicySpec_JWTProvider{
 			Issuer:               pp.Issuer,
 			Audiences:            pp.Audiences,
@@ -1129,7 +1135,7 @@ func translateJWTValidationOptions(opts *agentgateway.JWTValidationOptions) *api
 	if opts.RequiredClaims != nil {
 		claims = cast(*opts.RequiredClaims)
 	}
-	return &api.JWTValidationOptions{RequiredClaims: claims}
+	return &api.JWTValidationOptions{RequiredClaims: claims, RequireDpop: opts.RequireDPoP}
 }
 
 func processBasicAuthenticationPolicy(

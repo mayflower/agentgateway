@@ -7461,6 +7461,11 @@ spec:
                                                     type: integer
                                                 type: object
                                             type: object
+                                          dpop:
+                                            description: Request DPoP-bound access
+                                              tokens and sign backend requests with
+                                              RFC 9449 proofs.
+                                            type: boolean
                                           identityProvider:
                                             description: User identity provider authorization
                                               server, used for the RFC 8693 ID-JAG
@@ -9255,6 +9260,11 @@ spec:
                                             - message: assertionAudience is required
                                                 when using privateKeyJwt
                                               rule: '!has(self.privateKeyJwt) || has(self.privateKeyJwt.assertionAudience)'
+                                          dpop:
+                                            description: Request DPoP-bound access
+                                              tokens and sign backend requests with
+                                              RFC 9449 proofs.
+                                            type: boolean
                                           grantType:
                                             description: RFC followed by the request.
                                               Defaults to TokenExchange (RFC 8693).
@@ -11452,6 +11462,11 @@ spec:
                                                   type: integer
                                               type: object
                                           type: object
+                                        dpop:
+                                          description: Request DPoP-bound access tokens
+                                            and sign backend requests with RFC 9449
+                                            proofs.
+                                          type: boolean
                                         identityProvider:
                                           description: User identity provider authorization
                                             server, used for the RFC 8693 ID-JAG exchange.
@@ -13201,6 +13216,11 @@ spec:
                                           - message: assertionAudience is required
                                               when using privateKeyJwt
                                             rule: '!has(self.privateKeyJwt) || has(self.privateKeyJwt.assertionAudience)'
+                                        dpop:
+                                          description: Request DPoP-bound access tokens
+                                            and sign backend requests with RFC 9449
+                                            proofs.
+                                          type: boolean
                                         grantType:
                                           description: RFC followed by the request.
                                             Defaults to TokenExchange (RFC 8693).
@@ -19752,6 +19772,10 @@ spec:
                                     type: integer
                                 type: object
                             type: object
+                          dpop:
+                            description: Request DPoP-bound access tokens and sign
+                              backend requests with RFC 9449 proofs.
+                            type: boolean
                           identityProvider:
                             description: User identity provider authorization server,
                               used for the RFC 8693 ID-JAG exchange.
@@ -21344,6 +21368,10 @@ spec:
                                 || (has(self.method) && self.method == 'ClientSecretPost')
                             - message: assertionAudience is required when using privateKeyJwt
                               rule: '!has(self.privateKeyJwt) || has(self.privateKeyJwt.assertionAudience)'
+                          dpop:
+                            description: Request DPoP-bound access tokens and sign
+                              backend requests with RFC 9449 proofs.
+                            type: boolean
                           grantType:
                             description: RFC followed by the request. Defaults to
                               TokenExchange (RFC 8693).
@@ -22142,6 +22170,10 @@ spec:
                               list removes only the additional presence requirements. Expiration is
                               still checked whenever `exp` is present.
                             properties:
+                              requireDpop:
+                                description: Require DPoP-bound access tokens and
+                                  valid RFC 9449 proofs.
+                                type: boolean
                               requiredClaims:
                                 description: |-
                                   Additional claims that must be present in the token payload.
