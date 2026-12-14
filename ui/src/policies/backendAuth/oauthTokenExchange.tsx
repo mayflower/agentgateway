@@ -43,6 +43,10 @@ export type OAuthTokenExchangeDraft = {
 	subjectToken: TokenSourceDraft;
 	actor: boolean;
 	actorToken: TokenSourceDraft;
+	// Where the actor token comes from: the incoming request, or a file the
+	// gateway reads (a workload's own credential, re-read when it changes).
+	actorSource: 'request' | 'file';
+	actorFile: string;
 	enforceMayAct: boolean;
 	audiences: string[];
 	scopes: string[];
@@ -60,6 +64,10 @@ export function oauthTokenExchangeDraftFrom(value: unknown): OAuthTokenExchangeD
 	const auth = isRecord(value) ? value : {};
 	const actor = isRecord(auth.actorToken) ? auth.actorToken : undefined;
 	const actorToken = tokenSourceDraftFrom(actor);
+	const actorFile =
+		isRecord(actor?.source) && typeof actor.source.file === 'string'
+			? actor.source.file
+			: undefined;
 	return {
 		endpoint: endpointDraftFrom(auth),
 		clientAuth: clientAuthDraftFrom(auth.clientAuth, 'none'),
@@ -70,6 +78,8 @@ export function oauthTokenExchangeDraftFrom(value: unknown): OAuthTokenExchangeD
 		actorToken: actor
 			? actorToken
 			: { ...actorToken, source: { ...actorToken.source, mode: 'header' } },
+		actorSource: actorFile === undefined ? 'request' : 'file',
+		actorFile: actorFile ?? '',
 		enforceMayAct: actor?.enforceMayAct === true,
 		audiences: strings(auth.audiences),
 		scopes: strings(auth.scopes),
@@ -98,6 +108,9 @@ export function oauthTokenExchangeDraftToValue(draft: OAuthTokenExchangeDraft): 
 				exchange && draft.actor
 					? {
 							...tokenSourceDraftToValue(draft.actorToken),
+							...(draft.actorSource === 'file'
+								? { source: draft.actorFile.trim() ? { file: draft.actorFile.trim() } : undefined }
+								: {}),
 							enforceMayAct: draft.enforceMayAct || undefined
 						}
 					: undefined,
@@ -185,15 +198,64 @@ export function OAuthTokenExchangeFields(props: {
 							) : null}
 							{exchange && draft.actor ? (
 								<>
-									<TokenSourceFields
-										label="Actor token"
-										value={draft.actorToken}
-										help={props.help}
-										defaultDescription="Choose where the actor token is read from."
-										tokenTypePlaceholder={accessTokenType}
-										tokenTypeTooltip={props.help.field('ActorTokenSpec', 'tokenType')}
-										onChange={actorToken => patch({ actorToken })}
-									/>
+									<FieldGroup
+										label="Actor token from"
+										tooltip={props.help.field('ActorTokenSpec', 'source')}
+									>
+										<SegmentedControl<OAuthTokenExchangeDraft['actorSource']>
+											ariaLabel="Actor token from"
+											value={draft.actorSource}
+											options={[
+												{ value: 'request', label: 'Request', description: 'The caller sends it' },
+												{
+													value: 'file',
+													label: 'File',
+													description: "The gateway's own credential"
+												}
+											]}
+											onChange={actorSource => patch({ actorSource })}
+										/>
+									</FieldGroup>
+									{draft.actorSource === 'file' ? (
+										<>
+											<Field
+												label="Actor token file"
+												path={`${at}.actorToken.source.file`}
+												missing={!draft.actorFile.trim()}
+												hint="Read on use and re-read when the file changes, e.g. a projected service account token."
+											>
+												<Input
+													value={draft.actorFile}
+													onChange={event => patch({ actorFile: event.target.value })}
+													placeholder="/var/run/secrets/tokens/actor"
+												/>
+											</Field>
+											<Field
+												label="Token type"
+												tooltip={props.help.field('ActorTokenSpec', 'tokenType')}
+											>
+												<Input
+													value={draft.actorToken.tokenType}
+													onChange={event =>
+														patch({
+															actorToken: { ...draft.actorToken, tokenType: event.target.value }
+														})
+													}
+													placeholder={accessTokenType}
+												/>
+											</Field>
+										</>
+									) : (
+										<TokenSourceFields
+											label="Actor token source"
+											value={draft.actorToken}
+											help={props.help}
+											defaultDescription="Choose where the actor token is read from."
+											tokenTypePlaceholder={accessTokenType}
+											tokenTypeTooltip={props.help.field('ActorTokenSpec', 'tokenType')}
+											onChange={actorToken => patch({ actorToken })}
+										/>
+									)}
 									<OptionCheckbox
 										checked={draft.enforceMayAct}
 										onChange={enforceMayAct => patch({ enforceMayAct })}
