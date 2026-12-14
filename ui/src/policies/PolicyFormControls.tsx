@@ -196,6 +196,7 @@ export function targetFrom(value: unknown, fallbackHost = '127.0.0.1:9000'): Tar
 // A bordered checkbox row with a bold title and an optional muted description.
 export function OptionCheckbox(props: {
 	checked: boolean;
+	disabled?: boolean;
 	onChange: (checked: boolean) => void;
 	title: string;
 	description?: ReactNode;
@@ -204,10 +205,33 @@ export function OptionCheckbox(props: {
 		<Checkbox
 			className="config-option-row"
 			checked={props.checked}
+			disabled={props.disabled}
 			onChange={event => props.onChange(event.target.checked)}
 		>
 			<strong>{props.title}</strong>
 			{props.description ? <small>{props.description}</small> : null}
 		</Checkbox>
+	);
+}
+
+// Sender-constrained backend tokens (DPoP, RFC 9449) for an OAuth backend auth.
+export function DpopSetting(props: {
+	checked: boolean;
+	disabled?: boolean;
+	tooltip?: string;
+	path?: string;
+	description: ReactNode;
+	onChange: (checked: boolean) => void;
+}) {
+	return (
+		<FieldGroup label="Proof of possession" tooltip={props.tooltip} path={props.path}>
+			<OptionCheckbox
+				checked={props.checked}
+				disabled={props.disabled}
+				onChange={props.onChange}
+				title="Use DPoP"
+				description={props.description}
+			/>
+		</FieldGroup>
 	);
 }
