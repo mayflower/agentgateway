@@ -5935,3 +5935,61 @@ async fn dpop_gateway_verifies_rewritten_requests_and_cache_hits() {
 		}
 	}
 }
+
+#[tokio::test]
+async fn dpop_token_endpoint_stops_on_other_errors_and_redacts_reflected_proofs() {
+	let issuer = MockServer::start().await;
+	Mock::given(method("POST"))
+		.respond_with(|request: &wiremock::Request| {
+			ResponseTemplate::new(400)
+				.insert_header("dpop-nonce", "hint")
+				.set_body_json(json!({
+					"error":"invalid_grant","error_description":request.headers["dpop"].to_str().unwrap()
+				}))
+		})
+		.mount(&issuer)
+		.await;
+	let auth = OAuthTokenExchangeAuth {
+		dpop: Some(dpop_config()),
+		..base_auth(endpoint(&issuer))
+	};
+	let logs = CapturedLogs::default();
+	let err = logs
+		.capture(fetch_token(
+			&policy_client(),
+			&auth,
+			exchange_req("subject", TOKEN_TYPE_ACCESS),
+		))
+		.await
+		.unwrap_err();
+	let requests = issuer.received_requests().await.unwrap();
+	assert_eq!(requests.len(), 1);
+	let proof = requests[0].headers["dpop"].to_str().unwrap();
+	let seen = format!("{err:?} {err} {}", logs.text());
+	assert!(!seen.contains(proof));
+	assert!(seen.contains("<redacted>"));
+}
+
+#[tokio::test]
+async fn dpop_token_endpoint_retries_at_most_once() {
+	let issuer = mock_token_endpoint(
+		ResponseTemplate::new(400)
+			.insert_header("dpop-nonce", "again")
+			.set_body_json(json!({"error":"use_dpop_nonce"})),
+	)
+	.await;
+	let auth = OAuthTokenExchangeAuth {
+		dpop: Some(dpop_config()),
+		..base_auth(endpoint(&issuer))
+	};
+	assert!(
+		fetch_token(
+			&policy_client(),
+			&auth,
+			exchange_req("subject", TOKEN_TYPE_ACCESS)
+		)
+		.await
+		.is_err()
+	);
+	assert_eq!(issuer.received_requests().await.unwrap().len(), 2);
+}

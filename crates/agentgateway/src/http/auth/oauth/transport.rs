@@ -473,6 +473,7 @@ async fn send_via_backend(
 	spec: &ConfiguredTokenEndpoint<'_>,
 	req: &ExchangeRequest,
 ) -> Result<TokenResponse, FetchError> {
+	let started = tokio::time::Instant::now();
 	let mut retried = false;
 	loop {
 		let (mut request, mut sent_credentials) = build_token_request(&spec.request, req)?;
@@ -481,9 +482,16 @@ async fn send_via_backend(
 			request.extensions_mut().insert(config.clone());
 			request.extensions_mut().insert(handle.clone());
 		}
+		let timeout = if retried {
+			DEFAULT_TOKEN_ENDPOINT_TIMEOUT
+				.checked_sub(started.elapsed())
+				.ok_or_else(|| classify_token_endpoint_call_error(ProxyError::UpstreamCallTimeout))?
+		} else {
+			DEFAULT_TOKEN_ENDPOINT_TIMEOUT
+		};
 		request
 			.extensions_mut()
-			.insert(BackendRequestTimeout(DEFAULT_TOKEN_ENDPOINT_TIMEOUT));
+			.insert(BackendRequestTimeout(timeout));
 		request.extensions_mut().insert(dtrace::UntracedRequest);
 		let mut resp = client
 			.with_outbound(OutboundCallKind::Policy, OutboundCallSubtype::Oidc)
@@ -504,9 +512,13 @@ async fn send_via_backend(
 		{
 			let limit = http::response_buffer_limit(&resp);
 			let (parts, body) = resp.into_parts();
-			let bytes = http::read_body_with_limit(body, limit)
-				.await
-				.map_err(BackendAuthError::credential_provider)?;
+			let bytes = tokio::time::timeout_at(
+				started + DEFAULT_TOKEN_ENDPOINT_TIMEOUT,
+				http::read_body_with_limit(body, limit),
+			)
+			.await
+			.map_err(|_| classify_token_endpoint_call_error(ProxyError::UpstreamCallTimeout))?
+			.map_err(BackendAuthError::credential_provider)?;
 			if serde_json::from_slice::<serde_json::Value>(&bytes)
 				.is_ok_and(|v| v["error"] == "use_dpop_nonce")
 			{
