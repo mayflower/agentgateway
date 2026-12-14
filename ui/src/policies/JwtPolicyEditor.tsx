@@ -12,11 +12,13 @@ import {
 	ValidationMode
 } from '@/policies/AuthenticationFields';
 import {
+	type AuthorizationLocationDraft,
 	authorizationLocationFrom,
 	authorizationLocationToValue,
 	CredentialLocationSetting
 } from '@/policies/AuthorizationLocation';
 import { IdentifyOnlyContext } from '@/policies/IdentifyOnly';
+import { OptionCheckbox } from '@/policies/PolicyFormControls';
 import { PolicySteps } from '@/policies/PolicyLayout';
 import { cleanEmpty } from '@/policies/policyUtils';
 import type { JwtPolicy } from '@/policies/types';
@@ -28,6 +30,7 @@ type JwtDraft = Omit<JwtPolicy, 'location' | 'jwtValidationOptions'> & {
 	location?: unknown;
 	jwtValidationOptions?: {
 		requiredClaims?: string[];
+		requireDpop?: boolean;
 	};
 };
 
@@ -51,6 +54,10 @@ export function JwtPolicyEditor(props: {
 		() => new Set(props.jwt?.jwtValidationOptions?.requiredClaims ?? ['exp'])
 	);
 
+	const supportsDpop = supportsRequiredDpop(location);
+	const [requireDpop, setRequireDpop] = useState(
+		props.jwt?.jwtValidationOptions?.requireDpop === true
+	);
 	const preview = buildJwtPolicy();
 	const merged = useMergedEdits(props.jwt, preview);
 
@@ -68,12 +75,17 @@ export function JwtPolicyEditor(props: {
 				jwks: keys.value
 			}) as JwtPolicy),
 			jwtValidationOptions: {
-				requiredClaims: Array.from(requiredClaims)
+				requiredClaims: Array.from(requiredClaims),
+				requireDpop
 			}
 		} as JwtPolicy;
 	}
 
 	function save() {
+		if (requireDpop && !supportsDpop) {
+			setStep(2);
+			return;
+		}
 		if (!keys.validate()) {
 			setStep(1);
 			return;
@@ -154,19 +166,68 @@ export function JwtPolicyEditor(props: {
 										))}
 									</div>
 								</FieldGroup>
-								<CredentialLocationSetting
-									value={location}
-									help={props.help}
-									defaultDescription="Default: Authorization: Bearer token"
-									description="Override where this policy reads the JWT from."
-									onChange={setLocation}
+								<RequireDpopSetting
+									checked={requireDpop}
+									supportsDpop={supportsDpop}
+									tooltip={props.help.field<JWTValidationOptions>(
+										'JWTValidationOptions',
+										'requireDpop'
+									)}
+									onChange={setRequireDpop}
 								/>
+								{(!requireDpop || !supportsDpop) && (
+									<CredentialLocationSetting
+										value={location}
+										help={props.help}
+										defaultDescription="Default: Authorization: Bearer token"
+										description="Override where this policy reads the JWT from."
+										onChange={setLocation}
+									/>
+								)}
 							</>
 						)
 					}
 				]}
 			/>
 		</form>
+	);
+}
+
+export function supportsRequiredDpop(location: AuthorizationLocationDraft) {
+	return (
+		location.mode === 'default' ||
+		(location.mode === 'header' &&
+			location.headerName.trim().toLowerCase() === 'authorization' &&
+			location.headerPrefix.toLowerCase() === 'bearer ')
+	);
+}
+
+// A DPoP-bound token (one with a `cnf.jkt` claim) always needs its proof; this
+// also refuses bearer tokens from the issuer.
+export function RequireDpopSetting(props: {
+	checked: boolean;
+	supportsDpop: boolean;
+	tooltip?: string;
+	onChange: (checked: boolean) => void;
+}) {
+	return (
+		<FieldGroup
+			label="Proof of possession"
+			tooltip={props.tooltip}
+			path="jwtValidationOptions.requireDpop"
+		>
+			<OptionCheckbox
+				checked={props.checked}
+				disabled={!props.supportsDpop && !props.checked}
+				onChange={props.onChange}
+				title="Require DPoP"
+				description={
+					props.supportsDpop
+						? 'Accept only DPoP-bound tokens with a valid DPoP proof (RFC 9449). Bound tokens always need their proof.'
+						: 'Use the default Authorization header to require DPoP.'
+				}
+			/>
+		</FieldGroup>
 	);
 }
 
