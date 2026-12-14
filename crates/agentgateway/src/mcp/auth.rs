@@ -1468,6 +1468,34 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn dpop_mcp_rechecks_route_authenticated_bearer() {
+		for preserve in [true, false] {
+			let (route, mcp, token) = crate::http::jwt::tests::dpop_route_and_mcp(preserve);
+			let auth = McpAuthentication {
+				jwt_validator: Arc::new(mcp),
+				mode: crate::types::agent::McpAuthenticationMode::Optional,
+				..default_auth()
+			};
+			let mut req = auth_request("https://gateway.example/mcp", auth.clone());
+			req.headers_mut().insert(
+				::http::header::AUTHORIZATION,
+				format!("Bearer {token}").parse().unwrap(),
+			);
+			route.apply(None, &mut req).await.unwrap();
+			assert!(req.extensions().get::<Claims>().is_some());
+			assert_eq!(
+				req.headers().contains_key(::http::header::AUTHORIZATION),
+				preserve
+			);
+			let err = apply_token_validation(&mut req, &auth).await.unwrap_err();
+			assert_eq!(
+				err.into_response_with_grpc(false).status(),
+				StatusCode::UNAUTHORIZED
+			);
+		}
+	}
+
+	#[tokio::test]
 	async fn dpop_mcp_authentication_and_challenge() {
 		use crate::http::jwt::tests::{build_signed_token_with_payload, setup_test_jwt};
 		let (validator, kid, issuer, aud) = setup_test_jwt();

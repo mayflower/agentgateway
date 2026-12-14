@@ -421,6 +421,24 @@ pub(crate) fn setup_test_jwt() -> (Jwt, &'static str, &'static str, &'static str
 	setup_test_jwt_with_required_claims(JWTValidationOptions::default().required_claims)
 }
 
+pub(crate) fn dpop_route_and_mcp(preserve: bool) -> (Jwt, Jwt, String) {
+	let (mut route, kid, issuer, aud) = setup_test_jwt();
+	let mut mcp = route.clone();
+	mcp.providers[0].require_dpop = true;
+	mcp.mode = Mode::Optional;
+	route.preserve_token = preserve;
+	(
+		route,
+		mcp,
+		build_signed_token(
+			kid,
+			issuer,
+			aud,
+			jsonwebtoken::get_current_timestamp() + 300,
+		),
+	)
+}
+
 fn setup_test_jwt_with_required_claims(
 	required_claims: HashSet<String>,
 ) -> (Jwt, &'static str, &'static str, &'static str) {
@@ -1153,7 +1171,10 @@ pub fn test_validate_claims_multi_providers_same_issuer() {
 			serde_json::from_value(jwks.clone()).unwrap(),
 			issuer.to_string(),
 			Some(vec![aud.to_string()]),
-			JWTValidationOptions::default(),
+			JWTValidationOptions {
+				require_dpop: aud == "aud-2",
+				..Default::default()
+			},
 		)
 		.unwrap()
 	});
@@ -1167,7 +1188,8 @@ pub fn test_validate_claims_multi_providers_same_issuer() {
 
 	for aud in ["aud-1", "aud-2"] {
 		let token = build_signed_token("shared-kid", issuer, aud, now + 600);
-		let result = jwt.validate_claims(&token);
+		let result = jwt.validate_with_policy(&token);
+		assert_eq!(result.as_ref().unwrap().1, aud == "aud-2");
 		assert!(
 			result.is_ok(),
 			"{aud}: expected token to validate, got {result:?}"
