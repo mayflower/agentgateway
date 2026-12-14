@@ -666,6 +666,13 @@ pub fn parse_config(
 		database,
 		storage,
 		file_access: raw.file_access.clone().unwrap_or_default(),
+		oauth_trusted_proxies: raw
+			.oauth_trusted_proxies
+			.iter()
+			.map(|cidr| cidr.parse::<IpNet>().map_err(|e| {
+				anyhow::anyhow!("invalid config.oauthTrustedProxies entry {cidr}: {e}")
+			}))
+			.collect::<anyhow::Result<_>>()?,
 		sensitive_headers,
 		session_encoder,
 		session_key_unset,

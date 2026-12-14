@@ -885,6 +885,7 @@ impl HTTPProxy {
 		normalize_uri(self.is_https(), req)?;
 		let original_url = http::filters::OriginalUrl(req.uri().clone());
 		req.extensions_mut().insert(original_url);
+		http::oauth::record_forwarded_scheme(req, &self.inputs.cfg.oauth_trusted_proxies);
 		set_destination_hostname(req);
 		Ok(bind)
 	}

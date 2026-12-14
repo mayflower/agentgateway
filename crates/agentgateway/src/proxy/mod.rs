@@ -561,6 +561,9 @@ impl ProxyError {
 			ProxyError::JwtAuthenticationFailure(http::jwt::TokenError::CredentialRemoval(_)) => {
 				StatusCode::INTERNAL_SERVER_ERROR
 			},
+			ProxyError::JwtAuthenticationFailure(http::jwt::TokenError::AmbiguousAuthorization) => {
+				StatusCode::BAD_REQUEST
+			},
 			ProxyError::JwtAuthenticationFailure(_) => StatusCode::UNAUTHORIZED,
 			ProxyError::OidcFailure(ref error) => match error {
 				http::oidc::Error::AuthenticationRequired => StatusCode::UNAUTHORIZED,
@@ -596,6 +599,14 @@ impl ProxyError {
 				) =>
 			{
 				StatusCode::INTERNAL_SERVER_ERROR
+			},
+			ProxyError::McpAuthenticationFailure(ref inner, _)
+				if matches!(
+					inner.as_ref(),
+					ProxyError::JwtAuthenticationFailure(http::jwt::TokenError::AmbiguousAuthorization)
+				) =>
+			{
+				StatusCode::BAD_REQUEST
 			},
 			ProxyError::McpAuthenticationFailure(_, _) => StatusCode::UNAUTHORIZED,
 			ProxyError::AuthorizationFailed | ProxyError::DynamicBackendAddressDenied => {
@@ -750,7 +761,7 @@ impl ProxyError {
 		// RFC 6750 §3 requires a bearer challenge on a 401. Add it before the gRPC response is built
 		// so gRPC clients receive it too.
 		if let ProxyError::JwtAuthenticationFailure(error) = &this
-			&& code == StatusCode::UNAUTHORIZED
+			&& matches!(code, StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
 		{
 			rb = rb.header(
 				hyper::header::WWW_AUTHENTICATE,
@@ -791,7 +802,7 @@ impl ProxyError {
 		}
 
 		if let ProxyError::McpAuthenticationFailure(inner, challenge) = &this
-			&& code == StatusCode::UNAUTHORIZED
+			&& matches!(code, StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
 		{
 			let token_error = match inner.as_ref() {
 				ProxyError::JwtAuthenticationFailure(error) => Some(error),
@@ -802,6 +813,18 @@ impl ProxyError {
 				rb = rb.header(hyper::header::WWW_AUTHENTICATE, hv);
 			}
 			let (error, description) = match inner.as_ref() {
+				ProxyError::JwtAuthenticationFailure(http::jwt::TokenError::InvalidDpopProof) => {
+					("invalid_dpop_proof", "Invalid DPoP proof")
+				},
+				ProxyError::JwtAuthenticationFailure(http::jwt::TokenError::AmbiguousAuthorization) => {
+					("invalid_request", "Multiple access token credentials")
+				},
+				ProxyError::JwtAuthenticationFailure(http::jwt::TokenError::InvalidDpopToken) => {
+					("invalid_token", "Invalid DPoP access token")
+				},
+				ProxyError::JwtAuthenticationFailure(http::jwt::TokenError::DpopRequired) => {
+					("invalid_token", "DPoP-bound access token required")
+				},
 				ProxyError::JwtAuthenticationFailure(error) => match invalid_token_description(error) {
 					Some(description) => ("invalid_token", description),
 					None if matches!(error, http::jwt::TokenError::Missing) => {
@@ -844,6 +867,26 @@ fn bearer_challenge(
 	if let Some(url) = resource_metadata {
 		params.push(format!("resource_metadata=\"{url}\""));
 	}
+	if matches!(error, Some(http::jwt::TokenError::AmbiguousAuthorization)) {
+		params.push(r#"error="invalid_request""#.into());
+		let details = params.join(", ");
+		return format!(r#"Bearer {details}, DPoP algs="ES256", {details}"#);
+	}
+	if let Some(
+		http::jwt::TokenError::InvalidDpopProof
+		| http::jwt::TokenError::DpopRequired
+		| http::jwt::TokenError::InvalidDpopToken,
+	) = error
+	{
+		params.push("algs=\"ES256\"".into());
+		if matches!(error, Some(http::jwt::TokenError::InvalidDpopProof)) {
+			params.push("error=\"invalid_dpop_proof\"".into());
+		}
+		if matches!(error, Some(http::jwt::TokenError::InvalidDpopToken)) {
+			params.push(r#"error="invalid_token""#.into());
+		}
+		return format!("DPoP {}", params.join(", "));
+	}
 	if let Some(description) = error.and_then(invalid_token_description) {
 		params.push("error=\"invalid_token\"".to_string());
 		params.push(format!("error_description=\"{description}\""));
@@ -867,7 +910,12 @@ fn invalid_token_description(error: &http::jwt::TokenError) -> Option<&'static s
 		| TokenError::InvalidHeader(_)
 		| TokenError::MissingKeyId
 		| TokenError::UnknownKeyId(_) => Some("The bearer token is invalid"),
-		TokenError::Missing | TokenError::CredentialRemoval(_) => None,
+		TokenError::Missing
+		| TokenError::CredentialRemoval(_)
+		| TokenError::AmbiguousAuthorization
+		| TokenError::InvalidDpopToken
+		| TokenError::DpopRequired
+		| TokenError::InvalidDpopProof => None,
 	}
 }
 
