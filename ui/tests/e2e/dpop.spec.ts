@@ -74,6 +74,7 @@ test('MCP authentication disables required DPoP for a custom token header', asyn
 	await page.getByRole('button', { name: /MCP authentication/ }).click();
 	const dialog = page.getByRole('dialog', { name: 'MCP authentication' });
 	await expect(dialog.getByRole('checkbox', { name: /Require DPoP/ })).toBeDisabled();
+	await expect(dialog.getByText(/Raw YAML.*Authorization/)).toBeVisible();
 });
 
 test('JWT auth shows and clears a configured DPoP requirement', async ({ page }) => {
@@ -228,45 +229,77 @@ test('token exchange requires the default backend credential location for DPoP',
 	});
 });
 
-test('cross app access enables DPoP', async ({ page }) => {
-	const config = emptyConfig();
-	const caa = {
-		identityProvider: {
-			host: 'idp.example.com:443',
-			path: '/token',
-			clientAuth: { method: 'clientSecretBasic', clientId: 'gw', clientSecret: 'secret' }
-		},
-		resourceAuthorizationServer: {
-			host: 'as.example.com:443',
-			path: '/token',
-			clientAuth: { method: 'clientSecretBasic', clientId: 'gw', clientSecret: 'secret' }
-		},
-		audience: 'https://as.example.com'
-	};
-	(config.mcp as { targets: unknown[] }).targets = [
-		{
-			name: 'docs',
-			mcp: { host: 'http://docs.example.com/mcp' },
-			policies: { backendAuth: { crossAppAccess: caa } }
-		}
-	];
-	const gateway = await mockGateway(page, config);
-	await page.goto('/mcp/servers');
+for (const enabled of [false, true]) {
+	test(`cross app access toggles DPoP from ${enabled}`, async ({ page }) => {
+		const config = emptyConfig();
+		const caa = {
+			identityProvider: {
+				host: 'idp.example.com:443',
+				path: '/token',
+				clientAuth: { method: 'clientSecretBasic', clientId: 'gw', clientSecret: 'secret' }
+			},
+			resourceAuthorizationServer: {
+				host: 'as.example.com:443',
+				path: '/token',
+				clientAuth: { method: 'clientSecretBasic', clientId: 'gw', clientSecret: 'secret' }
+			},
+			audience: 'https://as.example.com'
+		};
+		(config.mcp as { targets: unknown[] }).targets = [
+			{
+				name: 'docs',
+				mcp: { host: 'http://docs.example.com/mcp' },
+				policies: { backendAuth: { crossAppAccess: enabled ? { ...caa, dpop: true } : caa } }
+			}
+		];
+		const gateway = await mockGateway(page, config);
+		await page.goto('/mcp/servers');
 
-	await page
-		.getByRole('row', { name: /docs/ })
-		.getByRole('button', { name: 'Edit server' })
-		.click();
-	await page.getByRole('button', { name: 'Continue', exact: true }).click();
-	await page.getByRole('button', { name: /Backend token/ }).click();
-	await page.getByRole('checkbox', { name: /Use DPoP/ }).check();
-	await page.getByRole('button', { name: 'Save server' }).click();
+		await page
+			.getByRole('row', { name: /docs/ })
+			.getByRole('button', { name: 'Edit server' })
+			.click();
+		await page.getByRole('button', { name: 'Continue', exact: true }).click();
+		await page.getByRole('button', { name: /Token request/ }).click();
+		await page.getByRole('checkbox', { name: /Use DPoP/ }).setChecked(!enabled);
+		await page.getByRole('button', { name: 'Save server' }).click();
 
-	await expect.poll(() => gateway.postedConfigs.length).toBe(1);
-	const saved = gateway.postedConfigs.at(-1) as {
-		mcp?: { targets?: Array<{ policies?: { backendAuth?: unknown } }> };
-	};
-	expect(saved.mcp?.targets?.[0]?.policies?.backendAuth).toEqual({
-		crossAppAccess: { ...caa, dpop: true }
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		const saved = gateway.postedConfigs.at(-1) as {
+			mcp?: { targets?: Array<{ policies?: { backendAuth?: unknown } }> };
+		};
+		expect(saved.mcp?.targets?.[0]?.policies?.backendAuth).toEqual({
+			crossAppAccess: enabled ? caa : { ...caa, dpop: true }
+		});
 	});
-});
+}
+for (const [mode, description] of [
+	['strict', /Valid DPoP token and proof required/],
+	['optional', /Requests without a token allowed/],
+	['permissive', /Failed validation does not block access/]
+] as const) {
+	test(`JWT DPoP in ${mode} mode`, async ({ page }) => {
+		const config = emptyConfig();
+		const auth = {
+			mode,
+			issuer: 'https://id.example.com',
+			jwks: { url: 'https://id.example.com/keys' },
+			jwtValidationOptions: { requiredClaims: [] }
+		};
+		(config.llm as { policies: Record<string, unknown> }).policies.jwtAuth = auth;
+		const gateway = await mockGateway(page, config);
+		await page.goto('/llm/policies');
+		await page.getByRole('button', { name: /JWT auth/ }).click();
+		const dialog = page.getByRole('dialog', { name: 'JWT auth' });
+		await dialog.getByRole('button', { name: /Advanced/ }).click();
+		await expect(dialog.getByText(description)).toBeVisible();
+		await dialog.getByRole('checkbox', { name: /Require DPoP/ }).check();
+		await dialog.getByRole('button', { name: 'Save' }).click();
+		await expect.poll(() => gateway.postedConfigs.length).toBe(1);
+		const saved = gateway.postedConfigs[0] as { llm: { policies: { jwtAuth: unknown } } };
+		expect(saved.llm.policies.jwtAuth).toEqual({
+			...auth,
+			jwtValidationOptions: { requiredClaims: [], requireDpop: true }
+		});
+	});
+}

@@ -167,6 +167,7 @@ export function JwtPolicyEditor(props: {
 									</div>
 								</FieldGroup>
 								<RequireDpopSetting
+									mode={mode}
 									checked={requireDpop}
 									supportsDpop={supportsDpop}
 									tooltip={props.help.field<JWTValidationOptions>(
@@ -202,9 +203,15 @@ export function supportsRequiredDpop(location: AuthorizationLocationDraft) {
 	);
 }
 
-// A DPoP-bound token (one with a `cnf.jkt` claim) always needs its proof; this
-// also refuses bearer tokens from the issuer.
+const dpopModes = {
+	strict: 'Strict · Valid DPoP token and proof required',
+	optional:
+		'Optional · Requests without a token allowed · Valid DPoP binding required with a token',
+	permissive: 'Permissive · Failed validation does not block access'
+} as const;
+
 export function RequireDpopSetting(props: {
+	mode: JwtMode;
 	checked: boolean;
 	supportsDpop: boolean;
 	tooltip?: string;
@@ -223,8 +230,8 @@ export function RequireDpopSetting(props: {
 				title="Require DPoP"
 				description={
 					props.supportsDpop
-						? 'Accept only DPoP-bound tokens with a valid DPoP proof (RFC 9449). Bound tokens always need their proof.'
-						: 'Use the default Authorization header to require DPoP.'
+						? dpopModes[props.mode]
+						: 'Raw YAML → default Authorization header (Bearer prefix)'
 				}
 			/>
 		</FieldGroup>

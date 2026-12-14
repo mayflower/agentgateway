@@ -158,6 +158,7 @@ export function McpAuthenticationPolicyEditor(props: {
 									/>
 								</Field>
 								<RequireDpopSetting
+									mode={mode}
 									checked={requireDpop}
 									supportsDpop={supportsDpop}
 									tooltip={props.help.field<JWTValidationOptions>(
