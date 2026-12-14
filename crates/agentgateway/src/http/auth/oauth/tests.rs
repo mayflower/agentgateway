@@ -3289,7 +3289,7 @@ async fn single_use_actor_grant_per_backend_attempt() {
 		["/grants", "/token", "/api", "/grants", "/token", "/api"]
 	);
 	assert_eq!(res.status(), 200);
-	for (i, attempt) in requests.chunks_exact(3).enumerate() {
+	for (i, attempt) in requests.as_chunks::<3>().0.iter().enumerate() {
 		let form: HashMap<_, _> = form_urlencoded::parse(&attempt[1].body).collect();
 		assert_eq!(form["grant_type"], GRANT_TYPE_TOKEN_EXCHANGE);
 		assert_eq!(form["actor_token_type"], TOKEN_TYPE_JWT);
