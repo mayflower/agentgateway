@@ -566,6 +566,7 @@ fn mcp_authentication_from_proto(
 		.jwt_validation_options
 		.as_ref()
 		.map(|vo| http::jwt::JWTValidationOptions {
+			require_dpop: false,
 			required_claims: vo.required_claims.iter().cloned().collect(),
 		})
 		.unwrap_or_default();
@@ -3171,6 +3172,7 @@ fn traffic_policy_from_proto(
 						.jwt_validation_options
 						.as_ref()
 						.map(|vo| http::jwt::JWTValidationOptions {
+							require_dpop: false,
 							required_claims: vo.required_claims.iter().cloned().collect(),
 						})
 						.unwrap_or_default();

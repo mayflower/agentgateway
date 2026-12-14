@@ -1,0 +1,361 @@
+use anyhow::{Context, ensure};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD as B64;
+use http::Uri;
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::digest::sha256;
+use crate::http::Request;
+
+#[derive(Serialize, Deserialize)]
+struct PublicKey {
+	crv: String,
+	kty: String,
+	x: String,
+	y: String,
+}
+
+impl PublicKey {
+	fn thumbprint(&self) -> String {
+		// RFC 7638 requires the four public EC members in lexicographic order.
+		hash(&serde_json::to_string(self).expect("string fields serialize"))
+	}
+}
+
+fn hash(value: &str) -> String {
+	B64.encode(sha256(value.as_bytes()))
+}
+
+// RFC 9449 section 4.3 excludes query and fragment. Normalize scheme,
+// host, default port, dot segments and percent-encoded unreserved bytes.
+fn target(uri: &Uri) -> anyhow::Result<url::Url> {
+	let scheme = uri.scheme_str().context("missing scheme")?;
+	let authority = uri.authority().context("missing authority")?;
+	ensure!(
+		matches!(scheme, "https" | "http")
+			&& !authority.as_str().contains('@')
+			&& !uri.path().contains('\\'),
+		"invalid HTTP target"
+	);
+	let mut path = String::new();
+	let mut bytes = uri.path().bytes();
+	while let Some(c) = bytes.next() {
+		if c == b'%' {
+			let pair = [
+				bytes.next().context("short escape")?,
+				bytes.next().context("short escape")?,
+			];
+			ensure!(pair.iter().all(u8::is_ascii_hexdigit), "invalid escape");
+			let value = u8::from_str_radix(std::str::from_utf8(&pair)?, 16)?;
+			if value.is_ascii_alphanumeric() || b"-._~".contains(&value) {
+				path.push(value as char)
+			} else {
+				path.push_str(&format!("%{value:02X}"))
+			}
+		} else {
+			path.push(c as char)
+		}
+	}
+	Ok(url::Url::parse(&format!("{scheme}://{authority}{path}"))?)
+}
+
+#[derive(Deserialize)]
+struct ProofHeader {
+	typ: String,
+	alg: String,
+	jwk: ProofKey,
+	#[serde(flatten)]
+	extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ProofKey {
+	crv: String,
+	kty: String,
+	x: String,
+	y: String,
+	#[serde(flatten)]
+	extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct ProofClaims {
+	jti: String,
+	htm: String,
+	htu: String,
+	ath: String,
+	iat: f64,
+}
+
+// Repeated validation by route JWT and MCP policies on the same request is
+// legitimate. A separate inbound request cannot supply this extension.
+#[derive(Clone, PartialEq)]
+struct VerifiedProof([u8; 32]);
+
+#[derive(Default)]
+struct ReplayWindow {
+	seen: std::collections::HashSet<[u8; 32]>,
+	order: std::collections::VecDeque<(std::time::Instant, [u8; 32])>,
+}
+
+impl ReplayWindow {
+	fn record(&mut self, id: [u8; 32]) -> anyhow::Result<()> {
+		let now = std::time::Instant::now();
+		while let Some((at, key)) = self.order.front() {
+			if now.duration_since(*at).as_secs() <= 180 {
+				break;
+			}
+			self.seen.remove(key);
+			self.order.pop_front();
+		}
+		// Never evict a still-valid proof to make room.
+		ensure!(
+			self.seen.len() < 100_000 && self.seen.insert(id),
+			"DPoP replay or full replay window"
+		);
+		self.order.push_back((now, id));
+		Ok(())
+	}
+}
+
+pub(crate) fn authorization(req: &Request) -> Option<&str> {
+	let (scheme, token) = req
+		.headers()
+		.get(http::header::AUTHORIZATION)?
+		.to_str()
+		.ok()?
+		.split_once(' ')?;
+	scheme
+		.eq_ignore_ascii_case("DPoP")
+		.then(|| token.trim_start_matches(' '))
+}
+
+pub(crate) fn verify(req: &mut Request, jkt: &str) -> anyhow::Result<()> {
+	verify_at(req, jkt, jsonwebtoken::get_current_timestamp())
+}
+
+fn verify_at(req: &mut Request, jkt: &str, now: u64) -> anyhow::Result<()> {
+	use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+	static REPLAY: std::sync::LazyLock<std::sync::Mutex<ReplayWindow>> =
+		std::sync::LazyLock::new(Default::default);
+	ensure!(
+		req
+			.headers()
+			.get_all(http::header::AUTHORIZATION)
+			.iter()
+			.count()
+			== 1,
+		"ambiguous authorization"
+	);
+	let access = authorization(req).context("missing DPoP authorization")?;
+	let mut headers = req.headers().get_all("dpop").iter();
+	let proof = headers.next().context("missing proof")?.to_str()?;
+	ensure!(
+		headers.next().is_none() && proof.len() <= 8192,
+		"invalid proof header"
+	);
+	let (input, sig) = proof.rsplit_once('.').context("missing signature")?;
+	let (header, payload) = input.split_once('.').context("missing payload")?;
+	let header: ProofHeader = serde_json::from_slice(&B64.decode(header)?)?;
+	ensure!(
+		header.typ.eq_ignore_ascii_case("dpop+jwt")
+			&& header.alg == "ES256"
+			&& !header.extra.contains_key("crit")
+			&& !header.extra.contains_key("b64"),
+		"unsupported proof header"
+	);
+	let jwk = header.jwk;
+	ensure!(
+		jwk.crv == "P-256" && jwk.kty == "EC" && !jwk.extra.contains_key("d"),
+		"invalid proof key"
+	);
+	let key = PublicKey {
+		crv: jwk.crv,
+		kty: jwk.kty,
+		x: jwk.x,
+		y: jwk.y,
+	};
+	ensure!(key.thumbprint() == jkt, "wrong proof key");
+	let x = B64.decode(key.x)?;
+	let y = B64.decode(key.y)?;
+	ensure!(x.len() == 32 && y.len() == 32, "invalid coordinates");
+	let point = [&[4u8][..], &x, &y].concat();
+	UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
+		.verify(input.as_bytes(), &B64.decode(sig)?)
+		.map_err(|_| anyhow::anyhow!("invalid proof signature"))?;
+	let claims: ProofClaims = serde_json::from_slice(&B64.decode(payload)?)?;
+	let now = now as f64;
+	ensure!(
+		(now - 120.0..=now + 60.0).contains(&claims.iat)
+			&& !claims.jti.is_empty()
+			&& claims.jti.len() <= 256,
+		"invalid proof time or id"
+	);
+	ensure!(
+		claims.htm == req.method().as_str() && claims.ath == hash(access),
+		"wrong method or token"
+	);
+	let original = crate::http::oauth::original_uri(req);
+	ensure!(
+		!claims.htu.contains(['?', '#']) && target(&claims.htu.parse()?)? == target(&original)?,
+		"wrong proof URI"
+	);
+	let verified = VerifiedProof(sha256(proof.as_bytes()));
+	if req.extensions().get::<VerifiedProof>() != Some(&verified) {
+		let id = sha256(format!("{jkt}:{}", claims.jti).as_bytes());
+		REPLAY
+			.lock()
+			.map_err(|_| anyhow::anyhow!("DPoP replay window unavailable"))?
+			.record(id)?;
+		req.extensions_mut().insert(verified);
+	}
+	Ok(())
+}
+
+#[test]
+fn dpop_rfc9449_figure_13() {
+	// Published interoperability vector, independent of the gateway signer.
+	let proof = concat!(
+		"eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7Imt0eSI6IkVDIiwieC",
+		"I6Imw4dEZyaHgtMzR0VjNoUklDUkRZOXpDa0RscEJoRjQyVVFVZldWQVdCRnMiLCJ5Ijoi",
+		"OVZFNGpmX09rX282NHpiVFRsY3VOSmFqSG10NnY5VERWclUwQ2R2R1JEQSIsImNydiI6Il",
+		"AtMjU2In19.eyJqdGkiOiJlMWozVl9iS2ljOC1MQUVCIiwiaHRtIjoiR0VUIiwiaHR1Ijo",
+		"iaHR0cHM6Ly9yZXNvdXJjZS5leGFtcGxlLm9yZy9wcm90ZWN0ZWRyZXNvdXJjZSIsImlhd",
+		"CI6MTU2MjI2MjYxOCwiYXRoIjoiZlVIeU8ycjJaM0RaNTNFc05yV0JiMHhXWG9hTnk1OUl",
+		"pS0NBcWtzbVFFbyJ9.2oW9RP35yRqzhrtNP86L-Ey71EOptxRimPPToA1plemAgR6pxHF8",
+		"y6-yqyVnmcw6Fy1dqd-jfxSYoMxhAJpLjA",
+	);
+	let mut req = http::Request::builder()
+		.uri("https://resource.example.org/protectedresource")
+		.header(
+			"authorization",
+			"DPoP Kz~8mXK1EalYznwH-LC-1fBAo.4Ljp~zsPE_NeO.gxU",
+		)
+		.header("dpop", proof)
+		.body(crate::http::Body::empty())
+		.unwrap();
+	let jkt = "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I";
+	let issued = 1562262618;
+	assert!(verify_at(&mut req, jkt, issued + 121).is_err());
+	assert!(verify_at(&mut req, jkt, issued - 61).is_err());
+	verify_at(&mut req, jkt, issued).unwrap();
+	req
+		.headers_mut()
+		.insert("dpop", proof.replace(".2oW", ".3oW").parse().unwrap());
+	assert!(verify_at(&mut req, jkt, issued).is_err());
+}
+
+#[test]
+fn dpop_and_metadata_share_trusted_external_scheme() {
+	use crate::http::oauth::{metadata_uri, original_uri, record_forwarded_scheme};
+	use crate::transport::stream::TCPConnectionInfo;
+	let config = Dpop::default();
+	let key = config.thumbprint().unwrap();
+	let url = "https://gateway.example/mcp";
+	for (peer, proto, ok) in [
+		("192.0.2.1:8000", "https", true),
+		("198.51.100.1:8000", "https", false),
+		("192.0.2.1:8000", "https,http", false),
+	] {
+		let mut req = http::Request::builder()
+			.uri("http://gateway.example/mcp")
+			.header("x-forwarded-proto", proto)
+			.extension(TCPConnectionInfo {
+				peer_addr: peer.parse().unwrap(),
+				local_addr: "127.0.0.1:80".parse().unwrap(),
+				start: std::time::Instant::now(),
+				raw_peer_addr: None,
+			})
+			.header("authorization", "DPoP access")
+			.header(
+				"dpop",
+				config.proof("GET", url, Some("access"), None).unwrap(),
+			)
+			.body(crate::http::Body::empty())
+			.unwrap();
+		record_forwarded_scheme(&mut req, &[]);
+		assert_eq!(original_uri(&req).scheme_str(), Some("http"));
+		record_forwarded_scheme(&mut req, &["192.0.2.0/24".parse().unwrap()]);
+		assert_eq!(metadata_uri(&req), original_uri(&req));
+		assert_eq!(original_uri(&req) == url, ok);
+		assert_eq!(verify(&mut req, &key).is_ok(), ok);
+	}
+}
+
+#[cfg(test)]
+pub(crate) use signing::Dpop;
+
+#[cfg(test)]
+mod signing {
+	use std::sync::{Arc, OnceLock};
+
+	use aws_lc_rs::rand::SystemRandom;
+	use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+	use base64::Engine;
+	use http::HeaderValue;
+	use serde_json::json;
+
+	use super::{B64, PublicKey, hash};
+
+	#[derive(Default)]
+	pub(crate) struct Dpop {
+		key: Arc<OnceLock<SigningKey>>,
+	}
+
+	struct SigningKey {
+		pair: EcdsaKeyPair,
+		jwk: PublicKey,
+	}
+
+	impl Dpop {
+		fn key(&self) -> anyhow::Result<&SigningKey> {
+			if let Some(key) = self.key.get() {
+				return Ok(key);
+			}
+			let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
+				.map_err(|_| anyhow::anyhow!("could not generate DPoP key"))?;
+			let point = pair.public_key().as_ref();
+			let jwk = PublicKey {
+				crv: "P-256".into(),
+				kty: "EC".into(),
+				x: B64.encode(&point[1..33]),
+				y: B64.encode(&point[33..]),
+			};
+			Ok(self.key.get_or_init(|| SigningKey { pair, jwk }))
+		}
+
+		pub fn thumbprint(&self) -> anyhow::Result<String> {
+			Ok(self.key()?.jwk.thumbprint())
+		}
+
+		pub fn proof(
+			&self,
+			method: &str,
+			uri: &str,
+			access: Option<&str>,
+			nonce: Option<&str>,
+		) -> anyhow::Result<HeaderValue> {
+			let key = self.key()?;
+			let header = json!({"typ":"dpop+jwt","alg":"ES256","jwk":key.jwk});
+			let mut claims = json!({"htm":method, "htu":uri, "iat":jsonwebtoken::get_current_timestamp(), "jti":uuid::Uuid::new_v4().to_string()});
+			if let Some(token) = access {
+				claims["ath"] = hash(token).into();
+			}
+			if let Some(value) = nonce {
+				claims["nonce"] = value.into();
+			}
+			let input = format!(
+				"{}.{}",
+				B64.encode(header.to_string()),
+				B64.encode(claims.to_string())
+			);
+			let signature = key
+				.pair
+				.sign(&SystemRandom::new(), input.as_bytes())
+				.map_err(|_| anyhow::anyhow!("could not sign DPoP proof"))?;
+			let mut proof = HeaderValue::try_from(format!("{input}.{}", B64.encode(signature.as_ref())))?;
+			proof.set_sensitive(true);
+			Ok(proof)
+		}
+	}
+}
