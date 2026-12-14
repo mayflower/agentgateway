@@ -28,7 +28,7 @@ import {
 	tokenSourceDraftFrom,
 	tokenSourceDraftToValue
 } from '@/policies/backendAuth/oauth';
-import { OptionCheckbox } from '@/policies/PolicyFormControls';
+import { DpopSetting, OptionCheckbox } from '@/policies/PolicyFormControls';
 import { cleanEmpty, isRecord } from '@/policies/policyUtils';
 import type { TransformationRow } from '@/policies/TransformationFields';
 import type { SchemaHelp } from '@/schemaHelp';
@@ -55,6 +55,7 @@ export type OAuthTokenExchangeDraft = {
 	additionalParams: TransformationRow[];
 	location: AuthorizationLocationDraft;
 	cache: CacheDraft;
+	dpop: boolean;
 };
 
 const strings = (value: unknown) =>
@@ -95,7 +96,8 @@ export function oauthTokenExchangeDraftFrom(value: unknown): OAuthTokenExchangeD
 				)
 			: [],
 		location: authorizationLocationFrom(auth.authorizationLocation),
-		cache: cacheDraftFrom(auth.cache)
+		cache: cacheDraftFrom(auth.cache),
+		dpop: auth.dpop === true
 	};
 }
 
@@ -124,7 +126,8 @@ export function oauthTokenExchangeDraftToValue(draft: OAuthTokenExchangeDraft): 
 			requestedTokenType: exchange ? draft.requestedTokenType.trim() : undefined,
 			additionalParams: params.length ? Object.fromEntries(params) : undefined,
 			authorizationLocation: authorizationLocationToValue(draft.location),
-			cache: cacheDraftToValue(draft.cache)
+			cache: cacheDraftToValue(draft.cache),
+			dpop: draft.dpop || undefined
 		}) ?? {}
 	);
 }
@@ -138,6 +141,11 @@ export function OAuthTokenExchangeFields(props: {
 	const patch = (next: Partial<OAuthTokenExchangeDraft>) => props.onChange({ ...draft, ...next });
 	const tip = (path: string) => props.help.field('OAuthTokenExchangeAuth', path);
 	const exchange = draft.grantType === 'tokenExchange';
+	const defaultLocation =
+		draft.location.mode === 'default' ||
+		(draft.location.mode === 'header' &&
+			draft.location.headerName.trim().toLowerCase() === 'authorization' &&
+			draft.location.headerPrefix === 'Bearer ');
 	return (
 		<AuthSteps
 			guided
@@ -298,13 +306,27 @@ export function OAuthTokenExchangeFields(props: {
 					title: 'Backend token',
 					content: (
 						<>
-							<CredentialLocationSetting
-								value={draft.location}
-								help={props.help}
-								defaultDescription="Default: Authorization: Bearer <token>"
-								description="Override where the exchanged token is sent."
-								allowExpression={false}
-								onChange={location => patch({ location })}
+							{!draft.dpop || !defaultLocation ? (
+								<CredentialLocationSetting
+									value={draft.location}
+									help={props.help}
+									defaultDescription="Default: Authorization: Bearer <token>"
+									description="Override where the exchanged token is sent."
+									allowExpression={false}
+									onChange={location => patch({ location })}
+								/>
+							) : null}
+							<DpopSetting
+								checked={draft.dpop}
+								disabled={!defaultLocation && !draft.dpop}
+								tooltip={tip('dpop')}
+								path={`${at}.dpop`}
+								description={
+									defaultLocation
+										? 'Send the bound token in the Authorization header and sign each backend request with a DPoP proof (RFC 9449).'
+										: 'Use the default credential location to enable DPoP.'
+								}
+								onChange={dpop => patch({ dpop })}
 							/>
 							<CacheFields
 								value={draft.cache}
