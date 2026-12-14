@@ -1040,6 +1040,7 @@ message FrontendPolicySpec {
 // Recognized values: "exp", "nbf", "aud", "iss", "sub".
 // Claims present in the token are still validated even if not listed as required.
 message JWTValidationOptions {
+  bool require_dpop = 2;
   // Claims that must be present in the token before validation.
   // Defaults to ["exp"]. Use an empty list to require no claims.
   repeated string required_claims = 1;
@@ -2380,6 +2381,7 @@ message OAuthClientAuth {
 
 // Token exchange for the OAuth family (RFC 8693 / RFC 7523).
 message OAuthTokenExchange {
+  bool dpop = 17;
   message TokenSpec {
     // Where to extract the token from the incoming request. The `expression`
     // (CEL) variant is permitted here.
@@ -2517,6 +2519,7 @@ message OAuthClientCredentials {
 
 // Cross App Access / ID-JAG backend authentication.
 message CrossAppAccessAuth {
+  bool dpop = 10;
   message ScopeOverride {
     repeated string values = 1;
   }

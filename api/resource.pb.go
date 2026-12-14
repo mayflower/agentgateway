@@ -8323,7 +8323,8 @@ func (*FrontendPolicySpec_Connect_) isFrontendPolicySpec_Kind() {}
 // Recognized values: "exp", "nbf", "aud", "iss", "sub".
 // Claims present in the token are still validated even if not listed as required.
 type JWTValidationOptions struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	RequireDpop bool                   `protobuf:"varint,2,opt,name=require_dpop,json=requireDpop,proto3" json:"require_dpop,omitempty"`
 	// Claims that must be present in the token before validation.
 	// Defaults to ["exp"]. Use an empty list to require no claims.
 	RequiredClaims []string `protobuf:"bytes,1,rep,name=required_claims,json=requiredClaims,proto3" json:"required_claims,omitempty"`
@@ -8359,6 +8360,13 @@ func (x *JWTValidationOptions) ProtoReflect() protoreflect.Message {
 // Deprecated: Use JWTValidationOptions.ProtoReflect.Descriptor instead.
 func (*JWTValidationOptions) Descriptor() ([]byte, []int) {
 	return file_resource_proto_rawDescGZIP(), []int{57}
+}
+
+func (x *JWTValidationOptions) GetRequireDpop() bool {
+	if x != nil {
+		return x.RequireDpop
+	}
+	return false
 }
 
 func (x *JWTValidationOptions) GetRequiredClaims() []string {
@@ -9948,6 +9956,7 @@ func (x *OAuthClientAuth) GetPrivateKeyJwt() *OAuthClientAuth_PrivateKeyJwt {
 // Token exchange for the OAuth family (RFC 8693 / RFC 7523).
 type OAuthTokenExchange struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
+	Dpop  bool                   `protobuf:"varint,17,opt,name=dpop,proto3" json:"dpop,omitempty"`
 	// ----- Token endpoint -----
 	TokenEndpoint *BackendReference `protobuf:"bytes,1,opt,name=token_endpoint,json=tokenEndpoint,proto3" json:"token_endpoint,omitempty"`
 	// Token endpoint path on the backend that must start with "/" (defaults to "/")
@@ -10024,6 +10033,13 @@ func (x *OAuthTokenExchange) ProtoReflect() protoreflect.Message {
 // Deprecated: Use OAuthTokenExchange.ProtoReflect.Descriptor instead.
 func (*OAuthTokenExchange) Descriptor() ([]byte, []int) {
 	return file_resource_proto_rawDescGZIP(), []int{71}
+}
+
+func (x *OAuthTokenExchange) GetDpop() bool {
+	if x != nil {
+		return x.Dpop
+	}
+	return false
 }
 
 func (x *OAuthTokenExchange) GetTokenEndpoint() *BackendReference {
@@ -10273,6 +10289,7 @@ func (x *OAuthClientCredentials) GetTranslationError() string {
 // Cross App Access / ID-JAG backend authentication.
 type CrossAppAccessAuth struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
+	Dpop  bool                   `protobuf:"varint,10,opt,name=dpop,proto3" json:"dpop,omitempty"`
 	// User identity provider authorization server, used for the RFC 8693 ID-JAG exchange.
 	IdentityProvider *CrossAppAccessAuth_Endpoint `protobuf:"bytes,1,opt,name=identity_provider,json=identityProvider,proto3" json:"identity_provider,omitempty"`
 	// Resource authorization server, used for the RFC 7523 jwt-bearer exchange.
@@ -10324,6 +10341,13 @@ func (x *CrossAppAccessAuth) ProtoReflect() protoreflect.Message {
 // Deprecated: Use CrossAppAccessAuth.ProtoReflect.Descriptor instead.
 func (*CrossAppAccessAuth) Descriptor() ([]byte, []int) {
 	return file_resource_proto_rawDescGZIP(), []int{73}
+}
+
+func (x *CrossAppAccessAuth) GetDpop() bool {
+	if x != nil {
+		return x.Dpop
+	}
+	return false
 }
 
 func (x *CrossAppAccessAuth) GetIdentityProvider() *CrossAppAccessAuth_Endpoint {
@@ -20975,8 +20999,9 @@ const file_resource_proto_rawDesc = "" +
 	"expression\x1aW\n" +
 	"\x06Fields\x12M\n" +
 	"\x03add\x18\x01 \x03(\v2;.agentgateway.dev.resource.FrontendPolicySpec.Metrics.FieldR\x03addB\x06\n" +
-	"\x04kind\"?\n" +
-	"\x14JWTValidationOptions\x12'\n" +
+	"\x04kind\"b\n" +
+	"\x14JWTValidationOptions\x12!\n" +
+	"\frequire_dpop\x18\x02 \x01(\bR\vrequireDpop\x12'\n" +
 	"\x0frequired_claims\x18\x01 \x03(\tR\x0erequiredClaims\"\x89j\n" +
 	"\x11TrafficPolicySpec\x12N\n" +
 	"\x05phase\x18\x01 \x01(\x0e28.agentgateway.dev.resource.TrafficPolicySpec.PolicyPhaseR\x05phase\x12>\n" +
@@ -21965,8 +21990,9 @@ const file_resource_proto_rawDesc = "" +
 	"\x13CLIENT_SECRET_BASIC\x10\x01\x12\x16\n" +
 	"\x12CLIENT_SECRET_POST\x10\x02\x12\x13\n" +
 	"\x0fPRIVATE_KEY_JWT\x10\x03B\x10\n" +
-	"\x0e_client_secret\"\xc6\x0e\n" +
-	"\x12OAuthTokenExchange\x12R\n" +
+	"\x0e_client_secret\"\xda\x0e\n" +
+	"\x12OAuthTokenExchange\x12\x12\n" +
+	"\x04dpop\x18\x11 \x01(\bR\x04dpop\x12R\n" +
 	"\x0etoken_endpoint\x18\x01 \x01(\v2+.agentgateway.dev.resource.BackendReferenceR\rtokenEndpoint\x123\n" +
 	"\x13token_endpoint_path\x18\a \x01(\tH\x00R\x11tokenEndpointPath\x88\x01\x01\x12U\n" +
 	"\x0finline_policies\x18\x0f \x03(\v2,.agentgateway.dev.resource.BackendPolicySpecR\x0einlinePolicies\x12V\n" +
@@ -22037,8 +22063,10 @@ const file_resource_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x16\n" +
 	"\x14_token_endpoint_pathB\x14\n" +
-	"\x12_translation_error\"\xa1\t\n" +
-	"\x12CrossAppAccessAuth\x12c\n" +
+	"\x12_translation_error\"\xb5\t\n" +
+	"\x12CrossAppAccessAuth\x12\x12\n" +
+	"\x04dpop\x18\n" +
+	" \x01(\bR\x04dpop\x12c\n" +
 	"\x11identity_provider\x18\x01 \x01(\v26.agentgateway.dev.resource.CrossAppAccessAuth.EndpointR\x10identityProvider\x12z\n" +
 	"\x1dresource_authorization_server\x18\x02 \x01(\v26.agentgateway.dev.resource.CrossAppAccessAuth.EndpointR\x1bresourceAuthorizationServer\x12\x1a\n" +
 	"\baudience\x18\x03 \x01(\tR\baudience\x12\x1c\n" +

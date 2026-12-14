@@ -1307,6 +1307,10 @@ type JWTProvider struct {
 // JWTValidationOptions controls claim presence requirements in addition to
 // those imposed by issuer and audience validation.
 type JWTValidationOptions struct {
+	// Require DPoP-bound access tokens and valid RFC 9449 proofs.
+	// +optional
+	RequireDPoP bool `json:"requireDpop,omitempty"`
+
 	// Additional claims that must be present in the token payload.
 	// Recognized values: `exp`, `nbf`, `aud`, `sub`.
 	// Defaults to `["exp"]` when omitted. An empty list adds no requirements
@@ -2007,6 +2011,10 @@ func (a *PromptGuardAuth) BackendAuth() *BackendAuth {
 
 // Cross App Access settings for backend authentication.
 type CrossAppAccessAuth struct {
+	// Request DPoP-bound access tokens and sign backend requests with RFC 9449 proofs.
+	// +optional
+	DPoP bool `json:"dpop,omitempty"`
+
 	// User identity provider authorization server, used for the RFC 8693 ID-JAG exchange.
 	// +required
 	IdentityProvider CrossAppAccessEndpoint `json:"identityProvider"`
@@ -2082,6 +2090,10 @@ type CrossAppAccessEndpoint struct {
 // +kubebuilder:validation:ExactlyOneOf=backendRef;url
 // +kubebuilder:validation:XValidation:rule="has(self.url) ? !has(self.path) : true",message="path may not be set when url is set"
 type OAuthTokenExchange struct {
+	// Request DPoP-bound access tokens and sign backend requests with RFC 9449 proofs.
+	// +optional
+	DPoP bool `json:"dpop,omitempty"`
+
 	// RFC 8693 token endpoint backend.
 	// +optional
 	PolicyBackendEndpoint `json:",inline"`

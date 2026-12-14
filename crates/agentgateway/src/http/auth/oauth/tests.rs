@@ -2156,6 +2156,7 @@ fn cross_app_access_from_proto_derives_oauth_chain(
 ) {
 	let auth = CrossAppAccessAuth::from_proto(
 		proto::CrossAppAccessAuth {
+			dpop: true,
 			identity_provider: Some(proto::cross_app_access_auth::Endpoint {
 				token_endpoint: Some(proto::BackendReference {
 					kind: Some(proto::backend_reference::Kind::Backend(
@@ -2207,6 +2208,7 @@ fn cross_app_access_from_proto_derives_oauth_chain(
 
 	let oauth = auth.oauth_token_exchange();
 	assert_eq!(oauth.requested_token_type, Some(OAuthTokenType::IdJag));
+	assert!(oauth.dpop.is_some());
 	assert_eq!(oauth.subject_token.token_type, expected_token_type);
 	assert!(matches!(
 		&oauth.subject_token.source,
@@ -5710,6 +5712,19 @@ fn dpop_resource_nonce_scope() {
 		attempt.observe(&mut headers);
 		headers.clear();
 	}
+}
+
+#[test]
+fn dpop_token_exchange_xds() {
+	let auth = OAuthTokenExchangeAuth::from_proto(
+		proto::OAuthTokenExchange {
+			dpop: true,
+			..Default::default()
+		},
+		&mut Diagnostics::default(),
+	)
+	.unwrap();
+	assert!(auth.dpop.is_some());
 }
 
 #[tokio::test]
