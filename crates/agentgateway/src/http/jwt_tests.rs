@@ -12,6 +12,58 @@ fn bearer_location() -> crate::http::auth::AuthorizationLocation {
 	crate::http::auth::AuthorizationLocation::bearer_header()
 }
 
+#[tokio::test]
+async fn required_dpop_checks_the_shared_location_for_all_providers() {
+	let resources = crate::resource_manager::ResourceFetcher::files_only();
+	let config = |location, require_dpop: bool| {
+		serde_json::from_value::<LocalJwtConfig>(json!({
+			"location": location,
+			"providers": [
+				{"issuer": "https://first.example", "jwks": r#"{"keys":[]}"#},
+				{"issuer": "https://second.example", "jwks": r#"{"keys":[]}"#,
+				 "jwtValidationOptions": {"requireDpop": require_dpop}}
+			]
+		}))
+		.unwrap()
+	};
+	for location in [
+		json!({"header": {"name": "x-user-token", "prefix": "Bearer "}}),
+		json!({"header": {"name": "Authorization"}}),
+		json!({"cookie": {"name": "token"}}),
+	] {
+		assert!(matches!(
+			config(location.clone(), true).try_into(&resources).await,
+			Err(JwkError::InvalidDpopLocation)
+		));
+		config(location, false).try_into(&resources).await.unwrap();
+	}
+	config(
+		json!({"header": {"name": "Authorization", "prefix": "bEaReR "}}),
+		true,
+	)
+	.try_into(&resources)
+	.await
+	.unwrap();
+}
+
+#[tokio::test]
+async fn required_dpop_rejects_custom_mcp_location() {
+	let auth: crate::types::agent::LocalMcpAuthentication = serde_json::from_value(json!({
+		"issuer": "https://issuer.example",
+		"resourceMetadata": {},
+		"authorizationLocation": {"header": {"name": "x-user-token"}},
+		"jwtValidationOptions": {"requireDpop": true}
+	}))
+	.unwrap();
+	let result = auth
+		.translate(&crate::resource_manager::ResourceFetcher::files_only())
+		.await;
+	assert!(matches!(
+		result.err().unwrap().downcast_ref::<JwkError>(),
+		Some(JwkError::InvalidDpopLocation)
+	));
+}
+
 // Deserialization: missing jwtValidationOptions defaults required_claims to ["exp"]
 #[test]
 fn test_deserialize_missing_jwt_validation_options_defaults_to_exp() {
@@ -365,8 +417,26 @@ pub fn test_unusable_jwks_skipped() {
 	));
 }
 
-fn setup_test_jwt() -> (Jwt, &'static str, &'static str, &'static str) {
+pub(crate) fn setup_test_jwt() -> (Jwt, &'static str, &'static str, &'static str) {
 	setup_test_jwt_with_required_claims(JWTValidationOptions::default().required_claims)
+}
+
+pub(crate) fn dpop_route_and_mcp(preserve: bool) -> (Jwt, Jwt, String) {
+	let (mut route, kid, issuer, aud) = setup_test_jwt();
+	let mut mcp = route.clone();
+	mcp.providers[0].require_dpop = true;
+	mcp.mode = Mode::Optional;
+	route.preserve_token = preserve;
+	(
+		route,
+		mcp,
+		build_signed_token(
+			kid,
+			issuer,
+			aud,
+			jsonwebtoken::get_current_timestamp() + 300,
+		),
+	)
 }
 
 fn setup_test_jwt_with_required_claims(
@@ -395,7 +465,10 @@ fn setup_test_jwt_with_required_claims(
 		jwks,
 		issuer.to_string(),
 		Some(vec![allowed_aud.to_string()]),
-		JWTValidationOptions { required_claims },
+		JWTValidationOptions {
+			required_claims,
+			..Default::default()
+		},
 	)
 	.unwrap();
 
@@ -1098,7 +1171,10 @@ pub fn test_validate_claims_multi_providers_same_issuer() {
 			serde_json::from_value(jwks.clone()).unwrap(),
 			issuer.to_string(),
 			Some(vec![aud.to_string()]),
-			JWTValidationOptions::default(),
+			JWTValidationOptions {
+				require_dpop: aud == "aud-2",
+				..Default::default()
+			},
 		)
 		.unwrap()
 	});
@@ -1112,7 +1188,8 @@ pub fn test_validate_claims_multi_providers_same_issuer() {
 
 	for aud in ["aud-1", "aud-2"] {
 		let token = build_signed_token("shared-kid", issuer, aud, now + 600);
-		let result = jwt.validate_claims(&token);
+		let result = jwt.validate_with_policy(&token);
+		assert_eq!(result.as_ref().unwrap().1, aud == "aud-2");
 		assert!(
 			result.is_ok(),
 			"{aud}: expected token to validate, got {result:?}"
@@ -1152,6 +1229,7 @@ pub fn test_empty_required_claims_accepts_token_without_exp() {
 	let kid = "no-exp-kid";
 
 	let jwt_validation_options = JWTValidationOptions {
+		require_dpop: false,
 		required_claims: HashSet::new(),
 	};
 
@@ -1256,6 +1334,7 @@ pub fn test_empty_required_claims_still_rejects_expired_tokens() {
 	let kid = "expired-kid";
 
 	let jwt_validation_options = JWTValidationOptions {
+		require_dpop: false,
 		required_claims: HashSet::new(),
 	};
 
@@ -1307,6 +1386,7 @@ pub fn test_required_claims_with_nbf_rejects_missing_nbf() {
 	let kid = "nbf-kid";
 
 	let jwt_validation_options = JWTValidationOptions {
+		require_dpop: false,
 		required_claims: HashSet::from(["exp".to_owned(), "nbf".to_owned()]),
 	};
 
@@ -1337,4 +1417,130 @@ pub fn test_required_claims_with_nbf_rejects_missing_nbf() {
 		result.is_err(),
 		"required_claims with nbf should reject tokens missing nbf claim"
 	);
+}
+
+#[tokio::test]
+async fn permissive_dpop_failure_keeps_credentials_without_attaching_claims() {
+	let (mut validator, kid, issuer, aud) = setup_test_jwt();
+	let token = build_signed_token_with_payload(
+		kid,
+		json!({
+			"iss": issuer, "aud": aud, "exp": jsonwebtoken::get_current_timestamp() + 300,
+			"sub": "alice", "cnf": {"jkt": "example"}
+		}),
+	);
+	for scheme in ["DPoP", "Bearer"] {
+		let mut req = ::http::Request::builder()
+			.uri("https://gateway.example/mcp")
+			.header("authorization", format!("{scheme} {token}"))
+			.body(crate::http::Body::empty())
+			.unwrap();
+		let headers = req.headers().clone();
+		validator.mode = Mode::Optional;
+		assert!(validator.apply(None, &mut req).await.is_err());
+
+		validator.mode = Mode::Permissive;
+		let mut log = make_min_req_log();
+		validator.apply(Some(&mut log), &mut req).await.unwrap();
+		assert_eq!(req.headers(), &headers);
+		assert!(req.extensions().get::<super::Claims>().is_none());
+		assert!(log.jwt_sub.is_none());
+	}
+}
+
+#[tokio::test]
+async fn dpop_bound_jwt_and_replay() {
+	use crate::http::dpop::Dpop;
+	let (mut validator, kid, issuer, aud) = setup_test_jwt();
+	validator.providers[0].require_dpop = true;
+	let config = Dpop::default;
+	let signer = config();
+	let token = build_signed_token_with_payload(
+		kid,
+		json!({
+			"iss":issuer,"aud":aud,"exp":jsonwebtoken::get_current_timestamp()+300,
+			"cnf":{"jkt": signer.thumbprint().unwrap()}
+		}),
+	);
+	let request = |scheme: &str, token: &str| {
+		::http::Request::builder()
+			.method("POST")
+			.uri("https://gateway.example:443/obot/mcp?trace=1")
+			.header("authorization", format!("{scheme} {token}"))
+			.body(crate::http::Body::empty())
+			.unwrap()
+	};
+	let uri = "https://gateway.example/obot/mcp";
+	let proof = signer.proof("POST", uri, Some(&token), None).unwrap();
+	for invalid in [
+		signer.proof("GET", uri, Some(&token), None).unwrap(),
+		signer
+			.proof("POST", "https://gateway.example/other", Some(&token), None)
+			.unwrap(),
+		signer.proof("POST", uri, Some("other"), None).unwrap(),
+		config().proof("POST", uri, Some(&token), None).unwrap(),
+		::http::HeaderValue::from_static("not-a-proof"),
+	] {
+		let mut req = request("DPoP", &token);
+		req.headers_mut().insert("dpop", invalid);
+		assert_eq!(
+			validator.apply(None, &mut req).await,
+			Err(TokenError::InvalidDpopProof)
+		);
+	}
+	let mut ambiguous = request("Bearer", &token);
+	ambiguous
+		.headers_mut()
+		.append("authorization", format!("DPoP {token}").parse().unwrap());
+	assert_eq!(
+		validator.apply(None, &mut ambiguous).await,
+		Err(TokenError::AmbiguousAuthorization)
+	);
+	assert_eq!(
+		validator.apply(None, &mut request("DPoP", "invalid")).await,
+		Err(TokenError::InvalidDpopToken)
+	);
+	let mut duplicate = request("DPoP", &token);
+	duplicate.headers_mut().append("dpop", proof.clone());
+	duplicate.headers_mut().append("dpop", proof.clone());
+	assert_eq!(
+		validator.apply(None, &mut duplicate).await,
+		Err(TokenError::InvalidDpopProof)
+	);
+	let mut valid = request("DPoP", &token);
+	valid.headers_mut().insert("dpop", proof.clone());
+	let mut route = validator.clone();
+	route.preserve_token = true;
+	route.apply(None, &mut valid).await.unwrap();
+	validator.apply(None, &mut valid).await.unwrap();
+	assert!(valid.extensions().get::<super::Claims>().is_some());
+	assert!(!valid.headers().contains_key("authorization"));
+	assert!(!valid.headers().contains_key("dpop"));
+	let mut replay = request("DPoP", &token);
+	replay.headers_mut().insert("dpop", proof);
+	assert_eq!(
+		validator.apply(None, &mut replay).await,
+		Err(TokenError::InvalidDpopProof)
+	);
+	let unbound = build_signed_token(
+		kid,
+		issuer,
+		aud,
+		jsonwebtoken::get_current_timestamp() + 300,
+	);
+	assert_eq!(
+		validator
+			.apply(None, &mut request("Bearer", &unbound))
+			.await,
+		Err(TokenError::DpopRequired)
+	);
+	validator.providers[0].require_dpop = false;
+	assert_eq!(
+		validator.apply(None, &mut request("Bearer", &token)).await,
+		Err(TokenError::DpopRequired)
+	);
+	validator
+		.apply(None, &mut request("Bearer", &unbound))
+		.await
+		.unwrap();
 }

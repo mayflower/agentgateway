@@ -242,6 +242,9 @@ pub struct RawConfig {
 	/// Additional request headers whose values should be redacted from trace and debug output.
 	#[serde(default)]
 	sensitive_headers: Vec<String>,
+	/// Direct proxy CIDRs allowed to supply a single X-Forwarded-Proto for OAuth metadata and DPoP.
+	#[serde(default)]
+	oauth_trusted_proxies: Vec<String>,
 
 	/// Custom CEL functions available to all CEL expressions. These can define re-usable snippets that
 	/// can be used in any expressions.
@@ -805,6 +808,8 @@ pub struct Config {
 	pub file_access: resource_manager::FileAccess,
 	#[serde_as(as = "Vec<serde_with::DisplayFromStr>")]
 	pub sensitive_headers: Vec<::http::HeaderName>,
+	#[serde_as(as = "Vec<serde_with::DisplayFromStr>")]
+	pub oauth_trusted_proxies: Vec<ipnet::IpNet>,
 
 	pub dns: client::Config,
 	pub proxy_metadata: ProxyMetadata,
