@@ -42,10 +42,6 @@ config:
   oauthTrustedProxies: ["192.0.2.0/24"]
 ```
 
-By default both DPoP validation and MCP OAuth metadata use the original
-connection scheme. Deployments previously relying on forwarded headers
-for MCP metadata must explicitly configure their trusted proxies.
-
 Proof verification supports ES256 and accepts issuance times up to 120 seconds
 in the past or 60 seconds in the future. Replay tracking is process-local
 and rejects new proofs when full. Replicas and restarts do not share this

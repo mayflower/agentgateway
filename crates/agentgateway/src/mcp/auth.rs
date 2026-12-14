@@ -8,7 +8,8 @@ use tracing::{debug, warn};
 
 use crate::http::jwt::Claims;
 use crate::http::oauth::{
-	authorization_server_metadata_url, entra_endpoints, openid_configuration_metadata_url,
+	authorization_server_metadata_url, entra_endpoints,
+	metadata_uri as request_uri_for_oauth_metadata, openid_configuration_metadata_url,
 };
 use crate::http::*;
 use crate::json;
@@ -349,8 +350,6 @@ fn uri_with_path(uri: Uri, path: &str) -> String {
 		uri
 	}
 }
-
-use crate::http::oauth::original_uri as request_uri_for_oauth_metadata;
 
 pub(super) async fn authorization_server_metadata(
 	req: &mut Request,
@@ -858,9 +857,6 @@ mod tests {
 		let req = ::http::Request::builder()
 			.uri("http://example.com/.well-known/oauth-protected-resource/mcp")
 			.header("x-forwarded-proto", "https")
-			.extension(crate::http::oauth::ForwardedScheme(
-				::http::uri::Scheme::HTTPS,
-			))
 			.body(Body::empty())
 			.expect("request should build");
 
@@ -908,9 +904,6 @@ mod tests {
 		let req = ::http::Request::builder()
 			.uri("http://gateway.example.com/.well-known/oauth-authorization-server/example/mcp")
 			.header("x-forwarded-proto", "https")
-			.extension(crate::http::oauth::ForwardedScheme(
-				::http::uri::Scheme::HTTPS,
-			))
 			.body(Body::empty())
 			.expect("request should build");
 
@@ -1029,9 +1022,6 @@ mod tests {
 			.uri("http://internal.example.com/.well-known/oauth-authorization-server/mcp")
 			.header("host", "internal.example.com")
 			.header("x-forwarded-proto", "https")
-			.extension(crate::http::oauth::ForwardedScheme(
-				::http::uri::Scheme::HTTPS,
-			))
 	}
 
 	#[rstest::rstest]

@@ -247,7 +247,7 @@ fn dpop_rfc9449_figure_13() {
 
 #[test]
 fn dpop_and_metadata_share_trusted_external_scheme() {
-	use crate::http::oauth::{original_uri, record_forwarded_scheme};
+	use crate::http::oauth::{metadata_uri, original_uri, record_forwarded_scheme};
 	use crate::transport::stream::TCPConnectionInfo;
 	let config = Dpop::default();
 	let key = config.thumbprint().unwrap();
@@ -273,7 +273,10 @@ fn dpop_and_metadata_share_trusted_external_scheme() {
 			)
 			.body(crate::http::Body::empty())
 			.unwrap();
+		record_forwarded_scheme(&mut req, &[]);
+		assert_eq!(original_uri(&req).scheme_str(), Some("http"));
 		record_forwarded_scheme(&mut req, &["192.0.2.0/24".parse().unwrap()]);
+		assert_eq!(metadata_uri(&req), original_uri(&req));
 		assert_eq!(original_uri(&req) == url, ok);
 		assert_eq!(verify(&mut req, &key).is_ok(), ok);
 	}
@@ -284,14 +287,15 @@ pub(crate) use signing::Dpop;
 
 #[cfg(test)]
 mod signing {
-	use aws_lc_rs::rand::SystemRandom;
-	use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-	use http::HeaderValue;
-	use serde_json::json;
 	use std::sync::{Arc, OnceLock};
 
-	use super::{B64, PublicKey, hash};
+	use aws_lc_rs::rand::SystemRandom;
+	use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 	use base64::Engine;
+	use http::HeaderValue;
+	use serde_json::json;
+
+	use super::{B64, PublicKey, hash};
 
 	#[derive(Default)]
 	pub(crate) struct Dpop {
