@@ -75,9 +75,13 @@ export function oauthTokenExchangeDraftFrom(value: unknown): OAuthTokenExchangeD
 		subjectToken: tokenSourceDraftFrom(auth.subjectToken),
 		actor: Boolean(actor),
 		// An actor token has no default source.
-		actorToken: actor
-			? actorToken
-			: { ...actorToken, source: { ...actorToken.source, mode: 'header' } },
+		actorToken:
+			actor && actorFile === undefined
+				? actorToken
+				: {
+						...actorToken,
+						source: { ...actorToken.source, mode: 'header', headerName: '', headerPrefix: '' }
+					},
 		actorSource: actorFile === undefined ? 'request' : 'file',
 		actorFile: actorFile ?? '',
 		enforceMayAct: actor?.enforceMayAct === true,
@@ -246,15 +250,21 @@ export function OAuthTokenExchangeFields(props: {
 											</Field>
 										</>
 									) : (
-										<TokenSourceFields
+										<FieldGroup
 											label="Actor token source"
-											value={draft.actorToken}
-											help={props.help}
-											defaultDescription="Choose where the actor token is read from."
-											tokenTypePlaceholder={accessTokenType}
-											tokenTypeTooltip={props.help.field('ActorTokenSpec', 'tokenType')}
-											onChange={actorToken => patch({ actorToken })}
-										/>
+											path={`${at}.actorToken.source`}
+											missing={!authorizationLocationToValue(draft.actorToken.source)}
+										>
+											<TokenSourceFields
+												label="Actor token"
+												value={draft.actorToken}
+												help={props.help}
+												defaultDescription="Choose where the actor token is read from."
+												tokenTypePlaceholder={accessTokenType}
+												tokenTypeTooltip={props.help.field('ActorTokenSpec', 'tokenType')}
+												onChange={actorToken => patch({ actorToken })}
+											/>
+										</FieldGroup>
 									)}
 									<OptionCheckbox
 										checked={draft.enforceMayAct}
