@@ -21,6 +21,7 @@ import {
 	tokenSourceDraftFrom,
 	tokenSourceDraftToValue
 } from '@/policies/backendAuth/oauth';
+import { DpopSetting } from '@/policies/PolicyFormControls';
 import { cleanEmpty, isRecord } from '@/policies/policyUtils';
 import type { SchemaHelp } from '@/schemaHelp';
 
@@ -36,6 +37,7 @@ export type CrossAppAccessDraft = {
 	accessTokenScopes: string[];
 	subjectToken: TokenSourceDraft;
 	cache: CacheDraft;
+	dpop: boolean;
 };
 
 const strings = (value: unknown) =>
@@ -74,7 +76,8 @@ export function crossAppAccessDraftFrom(value: unknown): CrossAppAccessDraft {
 				: 'none',
 		accessTokenScopes: accessTokenScopes ?? [],
 		subjectToken: tokenSourceDraftFrom(auth.subjectToken),
-		cache: cacheDraftFrom(auth.cache)
+		cache: cacheDraftFrom(auth.cache),
+		dpop: auth.dpop === true
 	};
 }
 
@@ -86,7 +89,8 @@ export function crossAppAccessDraftToValue(draft: CrossAppAccessDraft): unknown 
 		resources: authListValues(draft.resources),
 		scopes: authListValues(draft.scopes),
 		subjectToken: tokenSourceDraftToValue(draft.subjectToken),
-		cache: cacheDraftToValue(draft.cache)
+		cache: cacheDraftToValue(draft.cache),
+		dpop: draft.dpop || undefined
 	}) ?? {}) as Record<string, unknown>;
 	const customScopes = authListValues(draft.accessTokenScopes);
 	if (draft.accessTokenScopesMode === 'none') value.accessTokenScopes = [];
@@ -196,6 +200,13 @@ export function CrossAppAccessFields(props: {
 									onChange={accessTokenScopes => patch({ accessTokenScopes })}
 								/>
 							) : null}
+							<DpopSetting
+								checked={draft.dpop}
+								tooltip={tip('dpop')}
+								path="crossAppAccess.dpop"
+								description="Use one DPoP key for the identity assertion, its redemption and the backend requests (RFC 9449)."
+								onChange={dpop => patch({ dpop })}
+							/>
 							<CacheFields
 								value={draft.cache}
 								help={props.help}

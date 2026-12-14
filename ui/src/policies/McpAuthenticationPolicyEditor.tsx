@@ -4,7 +4,7 @@ import { useContext, useState } from 'react';
 import { LostFieldsWarning, useMergedEdits } from '@/components/EditorContracts';
 import { MiniMonacoEditor } from '@/components/MiniMonacoEditor';
 import { Field, FieldGroup, StatusBanner } from '@/components/Primitives';
-import type { LocalMcpAuthentication } from '@/gateway-config';
+import type { JWTValidationOptions, LocalMcpAuthentication } from '@/gateway-config';
 import {
 	AuthList,
 	authListValues,
@@ -12,7 +12,9 @@ import {
 	useSigningKeys,
 	ValidationMode
 } from '@/policies/AuthenticationFields';
+import { authorizationLocationFrom } from '@/policies/AuthorizationLocation';
 import { IdentifyOnlyContext } from '@/policies/IdentifyOnly';
+import { RequireDpopSetting, supportsRequiredDpop } from '@/policies/JwtPolicyEditor';
 import { PolicySteps } from '@/policies/PolicyLayout';
 import { cleanEmpty, isRecord, parseYamlText, toYamlMappingText } from '@/policies/policyUtils';
 import type { McpAuthenticationDraft } from '@/policies/types';
@@ -37,13 +39,19 @@ export function McpAuthenticationPolicyEditor(props: {
 	const [resourceMetadata, setResourceMetadata] = useState(() =>
 		toYamlMappingText(props.authentication?.resourceMetadata)
 	);
+	const [requireDpop, setRequireDpop] = useState(
+		props.authentication?.jwtValidationOptions?.requireDpop === true
+	);
+	const supportsDpop = supportsRequiredDpop(
+		authorizationLocationFrom(props.authentication?.authorizationLocation)
+	);
 	const [metadataError, setMetadataError] = useState<string | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const preview = safeBuild();
 	const merged = useMergedEdits(props.authentication, preview);
 
 	function build() {
-		return cleanEmpty({
+		const policy = cleanEmpty({
 			mode,
 			issuer: issuer.trim(),
 			audiences: authListValues(audiences),
@@ -51,6 +59,11 @@ export function McpAuthenticationPolicyEditor(props: {
 			jwks: keys.value,
 			resourceMetadata: resourceMetadata.trim() ? parseYamlText(resourceMetadata) : {}
 		}) as McpAuthenticationDraft;
+		// An explicit empty requiredClaims list overrides the default ["exp"].
+		return {
+			...policy,
+			jwtValidationOptions: { ...props.authentication?.jwtValidationOptions, requireDpop }
+		};
 	}
 
 	function safeBuild() {
@@ -63,6 +76,10 @@ export function McpAuthenticationPolicyEditor(props: {
 	}
 
 	function save() {
+		if (requireDpop && !supportsDpop) {
+			setStep(0);
+			return;
+		}
 		try {
 			if (!keys.validate()) {
 				setStep(1);
@@ -140,6 +157,15 @@ export function McpAuthenticationPolicyEditor(props: {
 										placeholder="optional OAuth client ID"
 									/>
 								</Field>
+								<RequireDpopSetting
+									checked={requireDpop}
+									supportsDpop={supportsDpop}
+									tooltip={props.help.field<JWTValidationOptions>(
+										'JWTValidationOptions',
+										'requireDpop'
+									)}
+									onChange={setRequireDpop}
+								/>
 							</>
 						)
 					},
