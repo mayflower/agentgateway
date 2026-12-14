@@ -52,6 +52,14 @@ pub use workload_authorization_grant::WorkloadAuthorizationGrantAuth;
 /// endpoint, using RFC 8693 token exchange or an RFC 7523 JWT bearer grant. Responses are cached.
 #[apply(schema!)]
 pub struct OAuthTokenExchangeAuth {
+	/// Bind the exchanged token to this policy and sign backend requests with DPoP.
+	#[serde(
+		default,
+		skip_serializing_if = "Option::is_none",
+		with = "crate::http::dpop"
+	)]
+	#[cfg_attr(feature = "schema", schemars(with = "bool"))]
+	dpop: Option<crate::http::dpop::Dpop>,
 	// ----- Token endpoint -----
 	/// Backend serving the RFC 8693 token endpoint and policies used when connecting to it.
 	/// A `host` URL may include the token endpoint path, such as `https://auth.example.com/oauth/token`.
@@ -208,6 +216,15 @@ impl OAuthTokenExchangeAuth {
 			return Err(format!("path {:?} must start with /", self.path));
 		}
 		validate_token_endpoint_path(&self.target, &self.path)?;
+		if let Some(dpop) = &self.dpop {
+			dpop
+				.validate()
+				.map_err(|e| format!("invalid dpop configuration: {e}"))?;
+			if !matches!(&self.authorization_location, AuthorizationLocation::Header { name, prefix } if name == ::http::header::AUTHORIZATION && prefix.as_deref() == Some("Bearer "))
+			{
+				return Err("dpop requires the default authorization location".into());
+			}
+		}
 		if self.grant_type == OAuthGrantType::JwtBearer {
 			if self.requested_token_type.is_some() {
 				return Err("requested_token_type is only valid with the token-exchange grant".into());
@@ -353,6 +370,7 @@ impl OAuthTokenExchangeAuth {
 		let cache = token_cache_from_proto(t.cache)?;
 
 		let auth = Self {
+			dpop: None,
 			target: SimpleBackendReferenceWithPoliciesAndPath {
 				target: SimpleBackendReferenceWithPolicies {
 					target: Arc::new(target),
@@ -454,8 +472,11 @@ impl OAuthTokenExchangeAuth {
 		#[derive(serde::Deserialize)]
 		struct ExpClaim {
 			exp: Option<f64>,
+			cnf: Option<Value>,
 		}
-		let expired = decode_unverified_jwt_claims::<ExpClaim>(&subject_token)
+		let claims = decode_unverified_jwt_claims::<ExpClaim>(&subject_token);
+		let expired = claims
+			.as_ref()
 			.and_then(|claims| claims.exp)
 			.is_some_and(|exp| exp <= jsonwebtoken::get_current_timestamp() as f64);
 		if expired {
@@ -463,6 +484,23 @@ impl OAuthTokenExchangeAuth {
 				jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
 			));
 			return Err(McpResourceChallenge::wrap(req, err));
+		}
+		// A gateway proof cannot demonstrate possession of a caller's key.
+		// Refuse locally before forwarding a bound subject to another service.
+		if let Some(binding) = claims
+			.as_ref()
+			.and_then(|c| c.cnf.as_ref())
+			.and_then(|c| c.get("jkt"))
+		{
+			let key = self
+				.dpop
+				.as_ref()
+				.map(|d| d.thumbprint())
+				.transpose()
+				.map_err(BackendAuthError::local)?;
+			if key.is_none() || key.as_deref() != binding.as_str() {
+				return Err(ProxyError::InvalidRequest);
+			}
 		}
 		let actor = self
 			.actor_token
@@ -517,7 +555,18 @@ impl OAuthTokenExchangeAuth {
 			location.remove(req).map_err(BackendAuthError::local)?;
 		}
 
-		super::insert_local_auth(&self.authorization_location, req, access_token)?;
+		if let Some(dpop) = &self.dpop {
+			let mut value = ::http::HeaderValue::try_from(format!("DPoP {access_token}"))
+				.map_err(BackendAuthError::local)?;
+			value.set_sensitive(true);
+			req
+				.headers_mut()
+				.insert(::http::header::AUTHORIZATION, value);
+			req.headers_mut().remove("dpop");
+			req.extensions_mut().insert(dpop.clone());
+		} else {
+			super::insert_local_auth(&self.authorization_location, req, access_token)?;
+		}
 
 		Ok(true)
 	}
@@ -1420,7 +1469,7 @@ async fn fetch_token_uncached(
 	let grant = transport::request_grant(client, &endpoint, req, grant_redemption.profile).await?;
 	transport::request_backend_token(
 		client,
-		&transport::ConfiguredTokenEndpoint::from(grant_redemption),
+		&transport::ConfiguredTokenEndpoint::for_redemption(grant_redemption, auth.dpop.as_ref()),
 		&ExchangeRequest::redeem(grant, req.grant_redemption_params.clone()),
 		None,
 	)
