@@ -8,25 +8,30 @@ use crate::{apply, schema};
 
 // Resolve once at ingress, before any policy can change request headers.
 #[derive(Clone)]
-pub(crate) struct ForwardedScheme(pub http::uri::Scheme);
+struct ForwardedScheme(Option<http::uri::Scheme>);
 
 pub(crate) fn record_forwarded_scheme(req: &mut crate::http::Request, trusted: &[ipnet::IpNet]) {
 	if trusted.is_empty() {
 		return;
 	}
-	let Some(tcp) = req
+	let scheme = trusted_scheme(req, trusted);
+	req.extensions_mut().insert(ForwardedScheme(scheme));
+}
+
+fn trusted_scheme(
+	req: &crate::http::Request,
+	trusted: &[ipnet::IpNet],
+) -> Option<http::uri::Scheme> {
+	let tcp = req
 		.extensions()
-		.get::<crate::transport::stream::TCPConnectionInfo>()
-	else {
-		return;
-	};
+		.get::<crate::transport::stream::TCPConnectionInfo>()?;
 	let peer = tcp
 		.raw_peer_addr
 		.unwrap_or(tcp.peer_addr)
 		.ip()
 		.to_canonical();
 	if !trusted.iter().any(|net| net.contains(&peer)) {
-		return;
+		return None;
 	}
 	let mut values = req.headers().get_all("x-forwarded-proto").iter();
 	if let Some(value) = values.next().and_then(|v| v.to_str().ok())
@@ -37,7 +42,9 @@ pub(crate) fn record_forwarded_scheme(req: &mut crate::http::Request, trusted: &
 			.parse::<http::uri::Scheme>()
 		&& (scheme == http::uri::Scheme::HTTP || scheme == http::uri::Scheme::HTTPS)
 	{
-		req.extensions_mut().insert(ForwardedScheme(scheme));
+		Some(scheme)
+	} else {
+		None
 	}
 }
 
@@ -46,7 +53,7 @@ pub(crate) fn original_uri(req: &crate::http::Request) -> http::Uri {
 		.extensions()
 		.get::<crate::http::filters::OriginalUrl>()
 		.map_or(req.uri(), |url| &url.0);
-	if let Some(ForwardedScheme(scheme)) = req.extensions().get::<ForwardedScheme>() {
+	if let Some(ForwardedScheme(Some(scheme))) = req.extensions().get::<ForwardedScheme>() {
 		let mut parts = uri.clone().into_parts();
 		parts.scheme = Some(scheme.clone());
 		if let Ok(external) = http::Uri::from_parts(parts) {
@@ -54,6 +61,15 @@ pub(crate) fn original_uri(req: &crate::http::Request) -> http::Uri {
 		}
 	}
 	uri.clone()
+}
+
+pub(crate) fn metadata_uri(req: &crate::http::Request) -> http::Uri {
+	let uri = original_uri(req);
+	if req.extensions().get::<ForwardedScheme>().is_some() {
+		uri
+	} else {
+		crate::http::x_headers::apply_forwarded_scheme(uri, req.headers())
+	}
 }
 
 pub(crate) const GRANT_TYPE_TOKEN_EXCHANGE: &str =
