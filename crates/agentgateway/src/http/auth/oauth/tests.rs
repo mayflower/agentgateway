@@ -3207,6 +3207,103 @@ fn oauth_token_type_from_urn_cases(#[case] token_type: &str, #[case] expected: b
 }
 
 #[tokio::test]
+async fn single_use_actor_grant_per_backend_attempt() {
+	use crate::proxy::request_builder::RequestBuilder;
+	use crate::test_helpers::proxymock::{BIND_KEY, base_gateway};
+	let resource = MockServer::start().await;
+	let provider = MockServer::start().await;
+	let issuer = MockServer::start().await;
+	let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+	let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+	header.typ = Some("oauth-wag+jwt".into());
+	let key = jsonwebtoken::EncodingKey::from_ec_pem(TEST_EC_PRIVATE_KEY_PEM.as_bytes()).unwrap();
+	let now = jsonwebtoken::get_current_timestamp();
+	let grants = ["first", "second"].map(|jti| {
+		jsonwebtoken::encode(
+			&header,
+			&json!({
+				"iss":"https://identity.example.org","aud":"https://as.example.org","sub":"agent",
+				"iat":now,"exp":now+120,"jti":jti
+			}),
+			&key,
+		)
+		.unwrap()
+	});
+	for (i, grant) in grants.iter().enumerate() {
+		for (server, url, reply) in [
+			(
+				&provider,
+				"/grants",
+				ResponseTemplate::new(200).set_body_json(json!({"wag":grant})),
+			),
+			(
+				&issuer,
+				"/token",
+				ResponseTemplate::new(200).set_body_json(
+					json!({"access_token":format!("issued-{i}"),"token_type":"Bearer","expires_in":300}),
+				),
+			),
+			(
+				&resource,
+				"/api",
+				ResponseTemplate::new(if i == 0 { 503 } else { 200 }),
+			),
+		] {
+			let received = received.clone();
+			Mock::given(method("POST"))
+				.and(path(url))
+				.respond_with(move |req: &wiremock::Request| {
+					received.lock().unwrap().push(req.clone());
+					reply.clone()
+				})
+				.with_priority(i as u8 + 1)
+				.up_to_n_times(1)
+				.mount(server)
+				.await;
+		}
+	}
+	let cfg: Value = crate::serdes::yaml::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../../examples/traffic-token-exchange/oauth-rfc8693/single-use-actor.yaml"
+	)))
+	.unwrap();
+	let route = &cfg["binds"][0]["listeners"][0]["routes"][0];
+	let mut backend = route["backends"][0]["policies"].clone();
+	backend["extAuthz"]["host"] = json!(provider.address().to_string());
+	backend["backendAuth"]["oauthTokenExchange"]["host"] = json!(issuer.address().to_string());
+	let mut gateway = base_gateway(&resource);
+	gateway.attach_route_policy(route["policies"].clone()).await;
+	gateway
+		.attached_backend_policy(resource.address(), backend)
+		.await;
+	let io = gateway.serve_http(BIND_KEY);
+	let res = RequestBuilder::new(::http::Method::POST, "http://client.example/api")
+		.header("authorization", "Bearer user")
+		.body(Body::from("payload"))
+		.send(io)
+		.await
+		.unwrap();
+	let requests = received.lock().unwrap();
+	assert_eq!(
+		requests.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+		["/grants", "/token", "/api", "/grants", "/token", "/api"]
+	);
+	assert_eq!(res.status(), 200);
+	for (i, attempt) in requests.chunks_exact(3).enumerate() {
+		let form: HashMap<_, _> = form_urlencoded::parse(&attempt[1].body).collect();
+		assert_eq!(form["grant_type"], GRANT_TYPE_TOKEN_EXCHANGE);
+		assert_eq!(form["actor_token_type"], TOKEN_TYPE_JWT);
+		assert_eq!(form["actor_token"], grants[i]);
+		assert_eq!(form["subject_token"], "user");
+		assert_eq!(
+			attempt[2].headers["authorization"],
+			format!("Bearer issued-{i}")
+		);
+		assert_eq!(attempt[2].body, b"payload");
+	}
+}
+
+#[tokio::test]
 async fn sends_actor_token() {
 	let mock = mock_token_endpoint(ResponseTemplate::new(200).set_body_json(token_body())).await;
 	let a = auth(endpoint(&mock));
