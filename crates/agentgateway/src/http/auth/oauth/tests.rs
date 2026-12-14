@@ -5993,3 +5993,54 @@ async fn dpop_token_endpoint_retries_at_most_once() {
 	);
 	assert_eq!(issuer.received_requests().await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn dpop_token_retry_uses_the_remaining_timeout() {
+	use tokio::time::{Instant, advance, pause, resume};
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let auth = OAuthTokenExchangeAuth {
+		dpop: Some(dpop_config()),
+		..base_auth(Arc::new(SimpleBackendReference::InlineBackend(
+			Target::Address(listener.local_addr().unwrap()),
+		)))
+	};
+	let retry = Arc::new(std::sync::OnceLock::new());
+	let observed = retry.clone();
+	let router = axum::Router::new().route(
+		"/token",
+		axum::routing::post(move |headers: ::http::HeaderMap| {
+			let observed = observed.clone();
+			async move {
+				let claims = verified_proof(headers["dpop"].to_str().unwrap()).1;
+				pause();
+				if claims["nonce"] == "challenge" {
+					observed.set(Instant::now()).unwrap();
+					return std::future::pending().await;
+				}
+				advance(Duration::from_secs(6)).await;
+				resume();
+				(
+					::http::StatusCode::BAD_REQUEST,
+					[("dpop-nonce", "challenge")],
+					axum::Json(json!({"error":"use_dpop_nonce"})),
+				)
+			}
+		}),
+	);
+	let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+	let result = fetch_token(
+		&policy_client(),
+		&auth,
+		exchange_req("subject", TOKEN_TYPE_ACCESS),
+	)
+	.await;
+	server.abort();
+	let Err(FetchError::Backend(BackendAuthError::CredentialProvider(err))) = result else {
+		panic!("expected a token endpoint timeout")
+	};
+	assert!(matches!(
+		err.downcast_ref::<ProxyError>(),
+		Some(ProxyError::UpstreamCallTimeout)
+	));
+	assert!(retry.get().unwrap().elapsed() < Duration::from_secs(5));
+}
