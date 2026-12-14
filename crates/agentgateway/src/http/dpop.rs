@@ -92,27 +92,37 @@ struct ProofClaims {
 #[derive(Clone, PartialEq)]
 struct VerifiedProof([u8; 32]);
 
+const MAX_AGE: u64 = 120;
+const CLOCK_SKEW: u64 = 60;
+const REPLAY_CAPACITY: usize = 100_000;
+
 #[derive(Default)]
 struct ReplayWindow {
+	exhausted: bool,
 	seen: std::collections::HashSet<[u8; 32]>,
 	order: std::collections::VecDeque<(std::time::Instant, [u8; 32])>,
 }
 
 impl ReplayWindow {
-	fn record(&mut self, id: [u8; 32]) -> anyhow::Result<()> {
-		let now = std::time::Instant::now();
+	fn record(&mut self, id: [u8; 32], now: std::time::Instant, limit: usize) -> anyhow::Result<()> {
 		while let Some((at, key)) = self.order.front() {
-			if now.duration_since(*at).as_secs() <= 180 {
+			if now.duration_since(*at).as_secs() <= MAX_AGE + CLOCK_SKEW {
 				break;
 			}
 			self.seen.remove(key);
 			self.order.pop_front();
 		}
 		// Never evict a still-valid proof to make room.
-		ensure!(
-			self.seen.len() < 100_000 && self.seen.insert(id),
-			"DPoP replay or full replay window"
-		);
+		if self.seen.len() >= limit {
+			ensure!(!self.seen.contains(&id), "repeated DPoP proof");
+			if !self.exhausted {
+				tracing::warn!(capacity = limit, "DPoP replay window full");
+				self.exhausted = true;
+			}
+			anyhow::bail!("DPoP replay window full");
+		}
+		self.exhausted = false;
+		ensure!(self.seen.insert(id), "repeated DPoP proof");
 		self.order.push_back((now, id));
 		Ok(())
 	}
@@ -186,7 +196,7 @@ fn verify_at(req: &mut Request, jkt: &str, now: u64) -> anyhow::Result<()> {
 	let claims: ProofClaims = serde_json::from_slice(&B64.decode(payload)?)?;
 	let now = now as f64;
 	ensure!(
-		(now - 120.0..=now + 60.0).contains(&claims.iat)
+		(now - MAX_AGE as f64..=now + CLOCK_SKEW as f64).contains(&claims.iat)
 			&& !claims.jti.is_empty()
 			&& claims.jti.len() <= 256,
 		"invalid proof time or id"
@@ -206,10 +216,71 @@ fn verify_at(req: &mut Request, jkt: &str, now: u64) -> anyhow::Result<()> {
 		REPLAY
 			.lock()
 			.map_err(|_| anyhow::anyhow!("DPoP replay window unavailable"))?
-			.record(id)?;
+			.record(id, std::time::Instant::now(), REPLAY_CAPACITY)?;
 		req.extensions_mut().insert(verified);
 	}
 	Ok(())
+}
+
+#[test]
+fn dpop_replay_capacity_is_reclaimed_only_after_expiry() {
+	use std::time::{Duration, Instant};
+	let mut window = ReplayWindow::default();
+	let start = Instant::now();
+	let end = start + Duration::from_secs(MAX_AGE + CLOCK_SKEW);
+	window.record([1; 32], start, 2).unwrap();
+	window
+		.record([2; 32], start + Duration::from_secs(1), 2)
+		.unwrap();
+	assert_eq!(
+		window.record([3; 32], end, 2).unwrap_err().to_string(),
+		"DPoP replay window full"
+	);
+	assert!(window.exhausted);
+	assert_eq!(
+		window.record([1; 32], end, 2).unwrap_err().to_string(),
+		"repeated DPoP proof"
+	);
+	let later = end + Duration::from_secs(1);
+	window.record([3; 32], later, 2).unwrap();
+	assert!(!window.exhausted);
+	assert_eq!(window.order.len(), 2);
+	assert!(!window.seen.contains(&[1; 32]));
+	assert!(window.seen.contains(&[2; 32]));
+	assert!(window.record([4; 32], later, 2).is_err());
+}
+
+#[test]
+fn dpop_concurrent_requests_accept_one_proof_once() {
+	let signer = Dpop::default();
+	let key = signer.thumbprint().unwrap();
+	let url = "https://gateway.example/mcp";
+	let proof = signer.proof("GET", url, Some("access"), None).unwrap();
+	let start = std::sync::Barrier::new(4);
+	std::thread::scope(|scope| {
+		let tasks: Vec<_> = (0..4)
+			.map(|_| {
+				scope.spawn(|| {
+					let mut req = http::Request::builder()
+						.uri(url)
+						.header("authorization", "DPoP access")
+						.header("dpop", proof.clone())
+						.body(crate::http::Body::empty())
+						.unwrap();
+					start.wait();
+					verify(&mut req, &key).is_ok()
+				})
+			})
+			.collect();
+		assert_eq!(
+			tasks
+				.into_iter()
+				.map(|t| t.join().unwrap())
+				.filter(|ok| *ok)
+				.count(),
+			1
+		);
+	});
 }
 
 #[test]
@@ -238,6 +309,27 @@ fn dpop_rfc9449_figure_13() {
 	let issued = 1562262618;
 	assert!(verify_at(&mut req, jkt, issued + 121).is_err());
 	assert!(verify_at(&mut req, jkt, issued - 61).is_err());
+	verify_at(&mut req, jkt, issued).unwrap();
+	verify_at(&mut req, jkt, issued).unwrap();
+	assert!(verify_at(&mut req, "other", issued).is_err());
+	*req.method_mut() = http::Method::POST;
+	assert!(verify_at(&mut req, jkt, issued).is_err());
+	*req.method_mut() = http::Method::GET;
+	let original = std::mem::replace(
+		req.uri_mut(),
+		"https://resource.example.org/other".parse().unwrap(),
+	);
+	assert!(verify_at(&mut req, jkt, issued).is_err());
+	*req.uri_mut() = original;
+	let auth = req
+		.headers_mut()
+		.insert(
+			"authorization",
+			http::HeaderValue::from_static("DPoP other"),
+		)
+		.unwrap();
+	assert!(verify_at(&mut req, jkt, issued).is_err());
+	req.headers_mut().insert("authorization", auth);
 	verify_at(&mut req, jkt, issued).unwrap();
 	req
 		.headers_mut()
@@ -274,6 +366,10 @@ fn dpop_and_metadata_share_trusted_external_scheme() {
 			.body(crate::http::Body::empty())
 			.unwrap();
 		record_forwarded_scheme(&mut req, &[]);
+		if proto == "https" {
+			assert_eq!(metadata_uri(&req), url);
+			assert!(verify(&mut req, &key).is_err());
+		}
 		assert_eq!(original_uri(&req).scheme_str(), Some("http"));
 		record_forwarded_scheme(&mut req, &["192.0.2.0/24".parse().unwrap()]);
 		assert_eq!(metadata_uri(&req), original_uri(&req));

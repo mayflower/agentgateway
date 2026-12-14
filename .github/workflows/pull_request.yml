@@ -88,6 +88,13 @@ jobs:
         name: cargo-timings-proxy-test-${{ runner.os }}
         path: target/cargo-timings/cargo-timing*.html
         retention-days: 2
+    - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
+      if: ${{ startsWith(matrix.os, 'blacksmith-') }}
+      with:
+        node-version-file: ui/.nvmrc
+    - name: Inbound DPoP interoperability
+      if: ${{ startsWith(matrix.os, 'blacksmith-') }}
+      run: tools/dpop-interop/run.sh
     - name: Stop Postgres
       if: ${{ always() && startsWith(matrix.os, 'blacksmith-') }}
       run: docker rm -f agw-test-postgres
