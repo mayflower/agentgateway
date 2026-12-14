@@ -30,6 +30,7 @@ spec:
   policies:
     auth:
       crossAppAccess:
+        dpop: true
         identityProvider:
           backendRef:
             group: agentgateway.dev
@@ -91,6 +92,7 @@ output:
       - auth:
           crossAppAccess:
             audience: https://resource.example.com
+            dpop: true
             identityProvider:
               clientAuth:
                 clientId: gateway-at-idp

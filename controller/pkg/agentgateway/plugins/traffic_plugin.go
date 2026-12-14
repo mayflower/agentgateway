@@ -336,11 +336,13 @@ func TranslateAgentgatewayPolicy(
 	return &status, agwPolicies
 }
 
+var errDPoPLocation = errors.New("requireDpop requires the default Authorization header with the Bearer prefix")
+
 func PolicyConditionMap(err error, hasTranslatedPolicies bool) map[string]*Condition {
 	conds := map[string]*Condition{}
 	if err != nil {
 		// If we produced some policies alongside errors, treat as partial validity
-		if hasTranslatedPolicies {
+		if hasTranslatedPolicies && !errors.Is(err, errDPoPLocation) {
 			conds[agentgateway.PolicyConditionAccepted] = &Condition{
 				Status:  metav1.ConditionTrue,
 				Reason:  agentgateway.PolicyReasonPartiallyValid,
@@ -956,6 +958,12 @@ func processJWTAuthenticationPolicy(ctx PolicyCtx, jwt *agentgateway.JWTAuthenti
 		errs = append(errs, err)
 	}
 	for idx, pp := range jwt.Providers {
+		if pp.Validation != nil && pp.Validation.RequireDPoP && p.AuthorizationLocation != nil {
+			header := p.AuthorizationLocation.GetHeader()
+			if !strings.EqualFold(header.GetName(), "Authorization") || !strings.EqualFold(header.GetPrefix(), "Bearer ") {
+				errs = append(errs, fmt.Errorf("provider %d (issuer %q): %w", idx, pp.Issuer, errDPoPLocation))
+			}
+		}
 		jp := &api.TrafficPolicySpec_JWTProvider{
 			Issuer:               pp.Issuer,
 			Audiences:            pp.Audiences,
@@ -996,6 +1004,11 @@ func processJWTAuthenticationPolicy(ctx PolicyCtx, jwt *agentgateway.JWTAuthenti
 		}
 	}
 
+	err := errors.Join(errs...)
+	if errors.Is(err, errDPoPLocation) {
+		p = &api.TrafficPolicySpec_JWT{Mode: api.TrafficPolicySpec_JWT_STRICT}
+	}
+
 	jwtPolicy := &api.Policy{
 		Key:  basePolicyName + jwtPolicySuffix,
 		Name: TypedResourceFromName(wellknown.AgentgatewayPolicyGVK.Kind, policy),
@@ -1011,7 +1024,7 @@ func processJWTAuthenticationPolicy(ctx PolicyCtx, jwt *agentgateway.JWTAuthenti
 		"policy", basePolicyName,
 		"agentgateway_policy", jwtPolicy.Name)
 
-	return jwtPolicy, errors.Join(errs...)
+	return jwtPolicy, err
 }
 
 func processOIDCPolicy(
@@ -1129,7 +1142,7 @@ func translateJWTValidationOptions(opts *agentgateway.JWTValidationOptions) *api
 	if opts.RequiredClaims != nil {
 		claims = cast(*opts.RequiredClaims)
 	}
-	return &api.JWTValidationOptions{RequiredClaims: claims}
+	return &api.JWTValidationOptions{RequiredClaims: claims, RequireDpop: opts.RequireDPoP}
 }
 
 func processBasicAuthenticationPolicy(

@@ -1262,6 +1262,7 @@ func BuildCrossAppAccess(ctx PolicyCtx, auth *agentgateway.CrossAppAccessAuth, n
 	cache := translateOAuthTokenCache(auth.Cache)
 
 	return &api.CrossAppAccessAuth{
+		Dpop:                        auth.DPoP,
 		IdentityProvider:            identityProvider,
 		ResourceAuthorizationServer: resourceAuthorizationServer,
 		Audience:                    auth.Audience,
@@ -1396,6 +1397,7 @@ func BuildOAuthTokenExchange(ctx PolicyCtx, auth *agentgateway.OAuthTokenExchang
 	}
 
 	oauth := &api.OAuthTokenExchange{
+		Dpop:                  auth.DPoP,
 		TokenEndpoint:         tokenEndpoint,
 		TokenEndpointPath:     tokenEndpointPath,
 		InlinePolicies:        inlinePolicies,
@@ -1413,6 +1415,12 @@ func BuildOAuthTokenExchange(ctx PolicyCtx, auth *agentgateway.OAuthTokenExchang
 	}
 	if tokenEndpointPath != nil && !strings.HasPrefix(*tokenEndpointPath, "/") {
 		errs = append(errs, fmt.Errorf("oauthTokenExchange.path %q must start with /", *tokenEndpointPath))
+	}
+	if auth.DPoP && auth.Location != nil {
+		header := auth.Location.Header
+		if header == nil || !strings.EqualFold(string(header.Name), "Authorization") || ptr.OrDefault(header.Prefix, "") != "Bearer " {
+			errs = append(errs, errors.New("oauthTokenExchange.dpop requires the default authorization location"))
+		}
 	}
 	if oauth.GrantType == api.OAuthTokenExchange_JWT_BEARER {
 		if oauth.ActorToken != nil {

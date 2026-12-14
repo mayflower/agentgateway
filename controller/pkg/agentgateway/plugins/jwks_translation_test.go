@@ -3,6 +3,7 @@ package plugins
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"istio.io/istio/pkg/kube/krt"
@@ -123,7 +124,7 @@ func TestProcessJWTAuthenticationPolicyTranslatesEmptyRequiredClaims(t *testing.
 			Issuer: "issuer.example",
 			JWKS:   agentgateway.JWKS{Inline: &inline},
 			Validation: &agentgateway.JWTValidationOptions{
-				RequiredClaims: new([]agentgateway.JWTClaim{}),
+				RequireDPoP: true, RequiredClaims: new([]agentgateway.JWTClaim{}),
 			},
 		}},
 	}
@@ -152,8 +153,57 @@ func TestProcessJWTAuthenticationPolicyTranslatesEmptyRequiredClaims(t *testing.
 	if got == nil {
 		t.Fatal("expected jwt validation options to be set")
 	}
+	if !got.GetRequireDpop() {
+		t.Fatal("missing DPoP requirement")
+	}
 	if len(got.GetRequiredClaims()) != 0 {
 		t.Fatalf("expected empty required claims, got %v", got.GetRequiredClaims())
+	}
+}
+
+func TestProcessJWTAuthenticationPolicyDPoPLocation(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		location    agentgateway.AuthorizationExtractionLocation
+		requireDPoP bool
+		wantErr     bool
+	}{
+		{"explicit default", agentgateway.AuthorizationExtractionLocation{Header: &agentgateway.AuthorizationHeaderLocation{Name: "authorization", Prefix: new("bEaReR ")}}, true, false},
+		{"missing prefix", agentgateway.AuthorizationExtractionLocation{Header: &agentgateway.AuthorizationHeaderLocation{Name: "Authorization"}}, true, true},
+		{"custom header", agentgateway.AuthorizationExtractionLocation{Header: &agentgateway.AuthorizationHeaderLocation{Name: "x-user-token", Prefix: new("Bearer ")}}, true, true},
+		{"cookie", agentgateway.AuthorizationExtractionLocation{Cookie: &agentgateway.AuthorizationCookieLocation{Name: "token"}}, true, true},
+		{"cookie without DPoP", agentgateway.AuthorizationExtractionLocation{Cookie: &agentgateway.AuthorizationCookieLocation{Name: "token"}}, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			auth := &agentgateway.JWTAuthentication{
+				Location: &tt.location,
+				Providers: []agentgateway.JWTProvider{{
+					Issuer:     "issuer.example",
+					JWKS:       agentgateway.JWKS{Inline: longStringPtr(`{"keys":[]}`)},
+					Validation: &agentgateway.JWTValidationOptions{RequireDPoP: tt.requireDPoP},
+				}},
+			}
+			pol, err := processJWTAuthenticationPolicy(PolicyCtx{}, auth, nil, "test", types.NamespacedName{})
+			got := pol.GetTraffic().GetJwt()
+			conds := PolicyConditionMap(err, pol != nil)
+			if got == nil {
+				t.Fatal("missing JWT policy")
+			}
+			if tt.wantErr {
+				if got.Mode != api.TrafficPolicySpec_JWT_STRICT || len(got.Providers) != 0 ||
+					conds[agentgateway.PolicyConditionAccepted].Status != "False" ||
+					conds[agentgateway.PolicyConditionAttached].Status != "False" {
+					t.Fatalf("invalid policy: %v, %v", got, conds)
+				}
+				if err == nil || !strings.Contains(err.Error(), "requireDpop") {
+					t.Fatalf("expected requireDpop location error, got %v", err)
+				}
+			} else if len(got.Providers) != 1 || got.Providers[0].GetJwtValidationOptions().GetRequireDpop() != tt.requireDPoP || conds[agentgateway.PolicyConditionAttached].Status != "True" {
+				t.Fatalf("valid policy: %v, %v", got, conds)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -221,7 +271,7 @@ func TestTranslateMCPAuthenticationSpecTranslatesEmptyRequiredClaims(t *testing.
 			},
 		},
 		Validation: &agentgateway.JWTValidationOptions{
-			RequiredClaims: new([]agentgateway.JWTClaim{}),
+			RequireDPoP: true, RequiredClaims: new([]agentgateway.JWTClaim{}),
 		},
 	}
 
@@ -249,6 +299,9 @@ func TestTranslateMCPAuthenticationSpecTranslatesEmptyRequiredClaims(t *testing.
 	got := spec.GetJwtValidationOptions()
 	if got == nil {
 		t.Fatal("expected jwt validation options to be set")
+	}
+	if !got.GetRequireDpop() {
+		t.Fatal("missing DPoP requirement")
 	}
 	if len(got.GetRequiredClaims()) != 0 {
 		t.Fatalf("expected empty required claims, got %v", got.GetRequiredClaims())

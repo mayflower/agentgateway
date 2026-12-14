@@ -566,7 +566,7 @@ fn mcp_authentication_from_proto(
 		.jwt_validation_options
 		.as_ref()
 		.map(|vo| http::jwt::JWTValidationOptions {
-			require_dpop: false,
+			require_dpop: vo.require_dpop,
 			required_claims: vo.required_claims.iter().cloned().collect(),
 		})
 		.unwrap_or_default();
@@ -3038,6 +3038,97 @@ fn phased_traffic_policy_from_proto(
 	})
 }
 
+fn jwt_from_proto(
+	jwt: &proto::agent::traffic_policy_spec::Jwt,
+	diagnostics: &mut Diagnostics,
+) -> Result<JwtAuthentication, ProtoError> {
+	use crate::types::proto::agent::traffic_policy_spec as tps;
+	let mode = match tps::jwt::Mode::try_from(jwt.mode)
+		.map_err(|_| ProtoError::EnumParse("invalid JWT mode".to_string()))?
+	{
+		tps::jwt::Mode::Optional => http::jwt::Mode::Optional,
+		tps::jwt::Mode::Strict => http::jwt::Mode::Strict,
+		tps::jwt::Mode::Permissive => http::jwt::Mode::Permissive,
+	};
+	let location = authorization_location(
+		diagnostics,
+		"jwtAuthentication.authorizationLocation.expression",
+		jwt.authorization_location.as_ref(),
+		http::auth::AuthorizationLocation::bearer_header(),
+	)?;
+	let providers = jwt
+		.providers
+		.iter()
+		.map(|p| {
+			let jwks_json = match &p.jwks_source {
+				Some(tps::jwt_provider::JwksSource::Inline(inline)) => inline,
+				None => {
+					return Err(ProtoError::Generic(
+						"JWT policy missing JWKS source".to_string(),
+					));
+				},
+			};
+			let audiences = if p.audiences.is_empty() {
+				None
+			} else {
+				Some(p.audiences.clone())
+			};
+			let jwt_validation_options = p
+				.jwt_validation_options
+				.as_ref()
+				.map(|vo| http::jwt::JWTValidationOptions {
+					require_dpop: vo.require_dpop,
+					required_claims: vo.required_claims.iter().cloned().collect(),
+				})
+				.unwrap_or_default();
+			jwt_validation_options
+				.validate_location(&location)
+				.map_err(|e| ProtoError::Generic(e.to_string()))?;
+			Ok(jwt_provider_from_inline_jwks_or_warn(
+				diagnostics,
+				"JWT policy",
+				jwks_json,
+				p.issuer.clone(),
+				audiences,
+				jwt_validation_options,
+			))
+		})
+		.collect::<Result<Vec<_>, _>>()?
+		.into_iter()
+		.flatten()
+		.collect();
+	let jwt_auth = http::jwt::Jwt::from_providers(providers, mode, location, jwt.preserve_token);
+	let mcp = match &jwt.mcp {
+		Some(mcp) => {
+			if jwt.providers.len() != 1 {
+				return Err(ProtoError::Generic(format!(
+					"JWT MCP extension requires exactly one provider, found {}",
+					jwt.providers.len()
+				)));
+			}
+			let provider = &jwt.providers[0];
+			Some(build_mcp_authentication(
+				provider.issuer.clone(),
+				provider.audiences.clone(),
+				mcp.provider,
+				convert_mcp_resource_metadata(mcp.resource_metadata.as_ref().map(|rm| rm.extra.iter())),
+				Arc::new(jwt_auth.clone()),
+				match tps::jwt::Mode::try_from(jwt.mode)
+					.map_err(|_| ProtoError::EnumParse("invalid JWT mode".to_string()))?
+				{
+					tps::jwt::Mode::Optional => McpAuthenticationMode::Optional,
+					tps::jwt::Mode::Strict => McpAuthenticationMode::Strict,
+					tps::jwt::Mode::Permissive => McpAuthenticationMode::Permissive,
+				},
+				mcp.client_id.clone(),
+				mcp.client_secret.clone().map(Into::into),
+			))
+		},
+		None => None,
+	};
+	Ok(JwtAuthentication { jwt: jwt_auth, mcp })
+}
+
 fn traffic_policy_from_proto(
 	spec: &proto::agent::TrafficPolicySpec,
 	oidc_cookie_encoder: Option<&http::sessionpersistence::Encoder>,
@@ -3144,94 +3235,31 @@ fn traffic_policy_from_proto(
 			TrafficPolicy::Authorization(authorization_from_proto(rbac, diagnostics))
 		},
 		Some(tps::Kind::Jwt(jwt)) => {
-			let mode = match tps::jwt::Mode::try_from(jwt.mode)
-				.map_err(|_| ProtoError::EnumParse("invalid JWT mode".to_string()))?
-			{
-				tps::jwt::Mode::Optional => http::jwt::Mode::Optional,
-				tps::jwt::Mode::Strict => http::jwt::Mode::Strict,
-				tps::jwt::Mode::Permissive => http::jwt::Mode::Permissive,
-			};
-			let providers = jwt
-				.providers
-				.iter()
-				.map(|p| {
-					let jwks_json = match &p.jwks_source {
-						Some(tps::jwt_provider::JwksSource::Inline(inline)) => inline,
-						None => {
-							return Err(ProtoError::Generic(
-								"JWT policy missing JWKS source".to_string(),
-							));
-						},
-					};
-					let audiences = if p.audiences.is_empty() {
-						None
-					} else {
-						Some(p.audiences.clone())
-					};
-					let jwt_validation_options = p
-						.jwt_validation_options
-						.as_ref()
-						.map(|vo| http::jwt::JWTValidationOptions {
-							require_dpop: false,
-							required_claims: vo.required_claims.iter().cloned().collect(),
-						})
-						.unwrap_or_default();
-					Ok(jwt_provider_from_inline_jwks_or_warn(
-						diagnostics,
-						"JWT policy",
-						jwks_json,
-						p.issuer.clone(),
-						audiences,
-						jwt_validation_options,
-					))
-				})
-				.collect::<Result<Vec<_>, _>>()?
-				.into_iter()
-				.flatten()
-				.collect();
-			let jwt_auth = http::jwt::Jwt::from_providers(
-				providers,
-				mode,
-				authorization_location(
-					diagnostics,
-					"jwtAuthentication.authorizationLocation.expression",
-					jwt.authorization_location.as_ref(),
-					http::auth::AuthorizationLocation::bearer_header(),
-				)?,
-				jwt.preserve_token,
-			);
-			let mcp = match &jwt.mcp {
-				Some(mcp) => {
-					if jwt.providers.len() != 1 {
-						return Err(ProtoError::Generic(format!(
-							"JWT MCP extension requires exactly one provider, found {}",
-							jwt.providers.len()
-						)));
+			let auth = match jwt_from_proto(jwt, diagnostics) {
+				Ok(auth) => auth,
+				Err(err)
+					if jwt.providers.iter().any(|p| {
+						p.jwt_validation_options
+							.as_ref()
+							.is_some_and(|v| v.require_dpop)
+					}) =>
+				{
+					diagnostics.add_warning(format!(
+						"invalid requireDpop JWT policy, denying requests: {err}"
+					));
+					JwtAuthentication {
+						jwt: http::jwt::Jwt::from_providers(
+							Vec::new(),
+							http::jwt::Mode::Strict,
+							http::auth::AuthorizationLocation::bearer_header(),
+							false,
+						),
+						mcp: None,
 					}
-					let provider = &jwt.providers[0];
-					Some(build_mcp_authentication(
-						provider.issuer.clone(),
-						provider.audiences.clone(),
-						mcp.provider,
-						convert_mcp_resource_metadata(mcp.resource_metadata.as_ref().map(|rm| rm.extra.iter())),
-						Arc::new(jwt_auth.clone()),
-						match tps::jwt::Mode::try_from(jwt.mode)
-							.map_err(|_| ProtoError::EnumParse("invalid JWT mode".to_string()))?
-						{
-							tps::jwt::Mode::Optional => McpAuthenticationMode::Optional,
-							tps::jwt::Mode::Strict => McpAuthenticationMode::Strict,
-							tps::jwt::Mode::Permissive => McpAuthenticationMode::Permissive,
-						},
-						mcp.client_id.clone(),
-						mcp.client_secret.clone().map(Into::into),
-					))
 				},
-				None => None,
+				Err(err) => return Err(err),
 			};
-			TrafficPolicy::JwtAuth(RequestPolicy::single(JwtAuthentication {
-				jwt: jwt_auth,
-				mcp,
-			}))
+			TrafficPolicy::JwtAuth(RequestPolicy::single(auth))
 		},
 		Some(tps::Kind::Transformation(tp)) => TrafficPolicy::Transformation(RequestPolicy::single(
 			transformation_from_proto(tp, diagnostics)?,
@@ -5869,6 +5897,46 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgltxBTVDLg7C6vE1T
 			);
 		}
 		Ok(())
+	}
+
+	#[test]
+	fn jwt_rejects_required_dpop_with_custom_location() {
+		use proto::agent::{authorization_location, traffic_policy_spec as tps};
+
+		let spec = proto::agent::TrafficPolicySpec {
+			kind: Some(tps::Kind::Jwt(tps::Jwt {
+				authorization_location: Some(proto::agent::AuthorizationLocation {
+					kind: Some(authorization_location::Kind::Cookie(
+						authorization_location::Cookie {
+							name: "token".into(),
+						},
+					)),
+				}),
+				providers: vec![tps::JwtProvider {
+					jwks_source: Some(tps::jwt_provider::JwksSource::Inline(
+						r#"{"keys":[]}"#.into(),
+					)),
+					jwt_validation_options: Some(proto::agent::JwtValidationOptions {
+						require_dpop: true,
+						..Default::default()
+					}),
+					..Default::default()
+				}],
+				..Default::default()
+			})),
+			..Default::default()
+		};
+		let mut diagnostics = Diagnostics::default();
+		assert!(matches!(
+			traffic_policy_from_proto(&spec, None, &mut diagnostics),
+			Ok(TrafficPolicy::JwtAuth(_))
+		));
+		assert!(
+			diagnostics
+				.into_warnings()
+				.iter()
+				.any(|w| w.contains("requireDpop"))
+		);
 	}
 
 	#[tokio::test]

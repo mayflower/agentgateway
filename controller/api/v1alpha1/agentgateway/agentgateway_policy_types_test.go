@@ -247,3 +247,40 @@ func TestByteSizeYAMLDecodeClampedValue(t *testing.T) {
 		})
 	}
 }
+
+func TestJWTDPoPLocation(t *testing.T) {
+	v := apitests.NewAgentgatewayValidator(t)
+	for _, tc := range []struct {
+		location string
+		valid    bool
+	}{
+		{"", true},
+		{"location: {header: {name: authorization, prefix: 'bEaReR '}}", true},
+		{"location: {header: {name: Authorization}}", false},
+		{"location: {cookie: {name: session}}", false},
+	} {
+		resource := `apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: dpop
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: example
+  traffic:
+    jwtAuthentication:
+      providers:
+      - issuer: https://issuer.example
+        jwks:
+          inline: '{"keys":[]}'
+        validation:
+          requireDpop: true
+      ` + tc.location
+		err := v.ValidateCustomResourceYAML(resource, nil)
+		if (err == nil) != tc.valid || (err != nil && !strings.Contains(err.Error(), "requireDpop")) {
+			t.Errorf("%s: %v", tc.location, err)
+		}
+		assert.NoError(t, v.ValidateCustomResourceYAML(strings.Replace(resource, "requireDpop: true", "requiredClaims: []", 1), nil))
+	}
+}

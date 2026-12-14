@@ -370,7 +370,7 @@ impl OAuthTokenExchangeAuth {
 		let cache = token_cache_from_proto(t.cache)?;
 
 		let auth = Self {
-			dpop: None,
+			dpop: t.dpop.then(Default::default),
 			target: SimpleBackendReferenceWithPoliciesAndPath {
 				target: SimpleBackendReferenceWithPolicies {
 					target: Arc::new(target),

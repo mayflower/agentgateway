@@ -1250,6 +1250,7 @@ type AuthorizationCookieLocation struct {
 
 // +kubebuilder:validation:XValidation:rule="!has(self.mcp) || size(self.providers) == 1",message="jwtAuthentication.mcp requires exactly one provider"
 // +kubebuilder:validation:XValidation:rule="!has(self.mcp) || !has(self.mode) || self.mode == 'Strict'",message="jwtAuthentication.mcp requires mode Strict"
+// +kubebuilder:validation:XValidation:rule="!has(self.location) || !self.providers.exists(p, has(p.validation) && has(p.validation.requireDpop) && p.validation.requireDpop) || (has(self.location.header) && self.location.header.name.lowerAscii() == 'authorization' && has(self.location.header.prefix) && self.location.header.prefix.lowerAscii() == 'bearer ')",message="requireDpop requires the default Authorization header with the Bearer prefix"
 type JWTAuthentication struct {
 	// Validation mode for JWT authentication. Defaults to `Strict`.
 	// +optional
@@ -1307,6 +1308,10 @@ type JWTProvider struct {
 // JWTValidationOptions controls claim presence requirements in addition to
 // those imposed by issuer and audience validation.
 type JWTValidationOptions struct {
+	// Require DPoP-bound access tokens and valid RFC 9449 proofs.
+	// +optional
+	RequireDPoP bool `json:"requireDpop,omitempty"`
+
 	// Additional claims that must be present in the token payload.
 	// Recognized values: `exp`, `nbf`, `aud`, `sub`.
 	// Defaults to `["exp"]` when omitted. An empty list adds no requirements
@@ -2007,6 +2012,10 @@ func (a *PromptGuardAuth) BackendAuth() *BackendAuth {
 
 // Cross App Access settings for backend authentication.
 type CrossAppAccessAuth struct {
+	// Request DPoP-bound access tokens and sign backend requests with RFC 9449 proofs.
+	// +optional
+	DPoP bool `json:"dpop,omitempty"`
+
 	// User identity provider authorization server, used for the RFC 8693 ID-JAG exchange.
 	// +required
 	IdentityProvider CrossAppAccessEndpoint `json:"identityProvider"`
@@ -2082,6 +2091,10 @@ type CrossAppAccessEndpoint struct {
 // +kubebuilder:validation:ExactlyOneOf=backendRef;url
 // +kubebuilder:validation:XValidation:rule="has(self.url) ? !has(self.path) : true",message="path may not be set when url is set"
 type OAuthTokenExchange struct {
+	// Request DPoP-bound access tokens and sign backend requests with RFC 9449 proofs.
+	// +optional
+	DPoP bool `json:"dpop,omitempty"`
+
 	// RFC 8693 token endpoint backend.
 	// +optional
 	PolicyBackendEndpoint `json:",inline"`

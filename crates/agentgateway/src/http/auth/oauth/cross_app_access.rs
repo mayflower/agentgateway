@@ -287,7 +287,7 @@ impl CrossAppAccessAuth {
 			None => None,
 		};
 		let config = CrossAppAccessAuthConfig {
-			dpop: None,
+			dpop: t.dpop.then(Default::default),
 			identity_provider: CrossAppAccessEndpoint::from_proto(t.identity_provider, diagnostics)?,
 			resource_authorization_server: CrossAppAccessEndpoint::from_proto(
 				t.resource_authorization_server,

@@ -2604,6 +2604,124 @@ mod tests {
 		}
 	}
 
+	#[tokio::test]
+	async fn xds_invalid_dpop_replaces_weaker_auth_and_recovers() {
+		use agent_xds::{Handler, XdsResource};
+
+		use crate::http::jwt::TokenError;
+		use crate::types::proto::agent::{
+			self as pb, authorization_location as loc, traffic_policy_spec as tps,
+		};
+
+		let updater = StoreUpdater::new(Arc::new(RwLock::new(Store::with_ipv6_enabled(true))));
+		let update = |name: &'static str, invalid: bool, required: bool| {
+			let policy = XdsPolicy {
+				key: name.into(),
+				target: Some(pb::PolicyTarget {
+					kind: Some(pb::policy_target::Kind::Gateway(
+						pb::policy_target::GatewayTarget {
+							name: name.into(),
+							namespace: "ns".into(),
+							..Default::default()
+						},
+					)),
+				}),
+				kind: Some(pb::policy::Kind::Traffic(pb::TrafficPolicySpec {
+					kind: Some(tps::Kind::Jwt(tps::Jwt {
+						mode: if required {
+							tps::jwt::Mode::Strict
+						} else {
+							tps::jwt::Mode::Optional
+						} as i32,
+						authorization_location: invalid.then(|| pb::AuthorizationLocation {
+							kind: Some(loc::Kind::Cookie(loc::Cookie {
+								name: "session".into(),
+							})),
+						}),
+						providers: vec![tps::JwtProvider {
+							issuer: "https://issuer.example".into(),
+							jwks_source: Some(tps::jwt_provider::JwksSource::Inline(
+								r#"{"keys":[]}"#.into(),
+							)),
+							jwt_validation_options: Some(pb::JwtValidationOptions {
+								require_dpop: required,
+								..Default::default()
+							}),
+							..Default::default()
+						}],
+						..Default::default()
+					})),
+					..Default::default()
+				})),
+				..Default::default()
+			};
+			XdsUpdate::Update(XdsResource {
+				name: strng::new(name),
+				resource: ADPResource {
+					kind: Some(XdsKind::Policy(policy)),
+				},
+			})
+		};
+		let selected = |name: &'static str| {
+			let listener = ListenerName {
+				gateway_name: strng::new(name),
+				..listener()
+			};
+			updater
+				.read()
+				.route_policies(&RoutePath {
+					listener: &listener,
+					service: None,
+					routes: vec![],
+					route_inlines: vec![],
+				})
+				.jwt
+				.select("jwt", &request_for_policy_selection())
+				.expect("JWT policy must remain active")
+		};
+		for (invalid, required) in [(true, true), (false, false), (true, true), (false, true)] {
+			let mut updates = [
+				update("gw", invalid, required),
+				update("other", false, false),
+			]
+			.into_iter();
+			let applied = updater.handle(Box::new(&mut updates));
+			if invalid {
+				let warnings = applied.unwrap_err();
+				assert_eq!(warnings.len(), 1);
+				let report = RejectedConfig::format_json(&warnings);
+				assert!(report.contains("\"warn\":"));
+				assert!(report.contains("requireDpop"));
+				assert!(!report.contains("\"error\":"));
+			} else {
+				applied.unwrap();
+			}
+			let jwt = selected("gw");
+			let result = jwt
+				.jwt
+				.apply(None, &mut request_for_policy_selection())
+				.await;
+			if invalid {
+				assert!(matches!(result, Err(TokenError::Missing)));
+				let mut req = request_for_policy_selection();
+				req.headers_mut().insert(
+					::http::header::AUTHORIZATION,
+					"Bearer invalid".parse().unwrap(),
+				);
+				assert!(jwt.jwt.apply(None, &mut req).await.is_err());
+			} else if required {
+				assert!(matches!(result, Err(TokenError::DpopRequired)));
+			} else {
+				result.unwrap();
+			}
+			selected("other")
+				.jwt
+				.apply(None, &mut request_for_policy_selection())
+				.await
+				.unwrap();
+		}
+	}
+
 	#[test]
 	fn xds_insert_trace_logs_identity_without_api_key() {
 		use agent_xds::{Handler, XdsResource};

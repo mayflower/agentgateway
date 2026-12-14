@@ -20,6 +20,7 @@ spec:
   policies:
     auth:
       oauthTokenExchange:
+        dpop: true
         backendRef:
           group: agentgateway.dev
           kind: AgentgatewayBackend
@@ -40,6 +41,7 @@ output:
           oauthTokenExchange:
             audiences:
             - api://payments
+            dpop: true
             tokenEndpoint:
               backend: default/token-endpoint
             tokenEndpointPath: /token

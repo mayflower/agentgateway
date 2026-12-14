@@ -1,0 +1,80 @@
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayParameters
+metadata:
+  name: dpop
+  namespace: default
+spec:
+  rawConfig:
+    config:
+      oauthTrustedProxies: ["192.0.2.0/24"]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: dpop
+spec:
+  controllerName: agentgateway.dev/agentgateway
+  parametersRef:
+    group: agentgateway.dev
+    kind: AgentgatewayParameters
+    namespace: default
+    name: dpop
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  namespace: default
+  name: dpop
+spec:
+  gatewayClassName: dpop
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 8080
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  namespace: default
+  name: api
+spec:
+  static:
+    host: api.example.org
+    port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  namespace: default
+  name: api
+spec:
+  parentRefs:
+  - name: dpop
+  hostnames: [gateway.example.org]
+  rules:
+  - backendRefs:
+    - group: agentgateway.dev
+      kind: AgentgatewayBackend
+      name: api
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  namespace: default
+  name: api
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: api
+  traffic:
+    jwtAuthentication:
+      mode: Strict
+      providers:
+      - issuer: https://id.example.org
+        audiences: [https://gateway.example.org]
+        jwks:
+          remote:
+            url: https://id.example.org/keys
+        validation:
+          requireDpop: true
