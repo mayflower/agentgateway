@@ -17,7 +17,36 @@ env:
   VERSION: 0.0.0-production.${{ github.sha }}
 
 jobs:
+  test:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test controller policy translation
+        run: >-
+          go test -tags=disable_pgv,agent ./controller/pkg/agentgateway/plugins
+          -run 'OAuth|ActorToken|CrossAppAccess|JWT|MCPAuthentication'
+      - uses: ./.github/actions/rust-build-cache
+        with:
+          cache-key: production-auth
+          save: "true"
+      - name: Test gateway authentication and HTTP transport
+        run: >-
+          cargo test --locked -p agentgateway --lib --
+          http::auth:: http::jwt:: http::dpop:: mcp::auth:: proxy::tests:: client::tests::
+
   build:
+    needs: test
     strategy:
       matrix:
         include:
