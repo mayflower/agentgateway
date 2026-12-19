@@ -420,6 +420,94 @@ async fn llm_token_budget_persists_and_blocks_requests() {
 	assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// A slow provider keeps requests in flight. A 100-token budget with a 50-token reservation admits
+/// two concurrent requests and rejects the third before it reaches the provider. Responses without
+/// usage are charged their reservation, so the spent budget then blocks further requests.
+#[tokio::test]
+async fn llm_token_budget_reservations_bound_concurrent_and_unreported_usage() {
+	let pool =
+		agentgateway::database::DatabasePool::connect_with_max_connections("sqlite::memory:", Some(1))
+			.await
+			.unwrap();
+	let policy = json!({
+		"apiKey": {
+			"keys": [{
+				"key": "sk-reserved",
+				"metadata": {"name": "reserved-key"},
+				"budgets": [{
+					"name": "tokens",
+					"limit": {"unit": "Tokens", "amount": 100},
+					"window": {"rolling": "1h"},
+					"onBudgetExceeded": "Block",
+					"reservation": 50
+				}]
+			}],
+			"mode": "strict"
+		}
+	});
+
+	let mut unreported: serde_json::Value =
+		serde_json::from_slice(llm_body!("response/completions/basic.json")).unwrap();
+	unreported.as_object_mut().unwrap().remove("usage");
+	let unreported = serde_json::to_vec(&unreported).unwrap();
+	let mock = wiremock::MockServer::start().await;
+	wiremock::Mock::given(wiremock::matchers::path_regex("/.*"))
+		.respond_with(
+			wiremock::ResponseTemplate::new(200)
+				.set_body_raw(unreported, "application/json")
+				.set_delay(Duration::from_millis(500)),
+		)
+		.mount(&mock)
+		.await;
+	let provider = llm_named_provider(
+		&mock,
+		AIProvider::OpenAI(openai::Provider {
+			model_override: None,
+			moderation: None,
+		}),
+		false,
+	);
+	let config = agentgateway::config::parse_config("{}".to_string(), None).unwrap();
+	config.budget_policy.initialize(pool).await.unwrap();
+	let (mock, mut bind, io) = setup_llm_named_provider_mock_with_config(mock, provider, config);
+	bind.attach_route_policy(policy).await;
+
+	let send = |io| async move {
+		let response = RequestBuilder::new(Method::POST, "http://lo/v1/chat/completions")
+			.header("authorization", "Bearer sk-reserved")
+			.body(Body::from(
+				llm_body!("requests/completions/basic.json").to_vec(),
+			))
+			.send(io)
+			.await
+			.unwrap();
+		let status = response.status();
+		response.into_body().collect().await.unwrap();
+		status
+	};
+	// Each request uses its own connection so the three run concurrently.
+	let (first, second, third) = tokio::join!(
+		send(bind.serve_http(BIND_KEY)),
+		send(bind.serve_http(BIND_KEY)),
+		send(bind.serve_http(BIND_KEY))
+	);
+	let mut statuses = vec![first, second, third];
+	statuses.sort();
+	assert_eq!(
+		statuses,
+		vec![
+			StatusCode::OK,
+			StatusCode::OK,
+			StatusCode::TOO_MANY_REQUESTS
+		]
+	);
+	assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+
+	// Both responses lacked usage and were charged 50 tokens each: the budget is spent.
+	assert_eq!(send(io).await, StatusCode::TOO_MANY_REQUESTS);
+	assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn llm_detect_mode_passthrough_without_rewrite() {
 	let mock = body_mock(llm_body!("response/completions/basic.json")).await;
