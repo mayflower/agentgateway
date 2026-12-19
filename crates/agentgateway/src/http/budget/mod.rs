@@ -31,6 +31,9 @@ struct BudgetCounter {
 	definition: Option<BudgetDefinition>,
 	amount: Decimal,
 	pending: Decimal,
+	/// Reservations held by admitted requests whose usage is not settled yet. In-flight
+	/// reservations survive window changes: they are released when their request settles.
+	reserved: Decimal,
 	unit: Option<BudgetLimitUnit>,
 	/// [`UNBOUNDED_WINDOW`] for a budget without a window, whose usage never resets.
 	rolling: Duration,
@@ -51,6 +54,7 @@ impl BudgetCounter {
 			definition: Some(definition.clone()),
 			amount: Decimal::ZERO,
 			pending: Decimal::ZERO,
+			reserved: Decimal::ZERO,
 			unit: Some(budget.limit.unit),
 			rolling,
 			window_start,
@@ -123,8 +127,8 @@ struct BudgetDefinition {
 /// A named budget attached to a standalone API key.
 ///
 /// Usage is charged after an LLM response when the provider reports the tokens or cost required by
-/// the configured unit. Requests with unavailable usage are logged but cannot be charged or blocked
-/// retroactively.
+/// the configured unit. Without a `reservation`, requests with unavailable usage are logged but
+/// cannot be charged, and concurrent requests admitted below the limit can together exceed it.
 #[apply(schema_de!)]
 pub struct Budget {
 	/// Stable name for this budget within its owning API key.
@@ -137,6 +141,14 @@ pub struct Budget {
 	pub window: Option<BudgetWindow>,
 	/// Action taken when the budget is exceeded.
 	pub on_budget_exceeded: BudgetExceededAction,
+	/// Amount, in the limit's unit, held for each admitted request until its usage is settled.
+	/// A request is admitted only while the charged usage, all in-flight reservations and its own
+	/// reservation stay within the limit, so concurrent requests on one gateway cannot overspend it
+	/// as long as no single request costs more than the reservation. A completed response without
+	/// the usage the unit needs is charged the reservation. Requests that end without an LLM
+	/// response release their reservation without a charge.
+	#[serde(default)]
+	pub reservation: Option<BudgetAmount>,
 }
 
 #[apply(schema_de!)]
@@ -286,6 +298,8 @@ pub(crate) struct BudgetRegistration(HashMap<String, BudgetDefinition>);
 pub struct BudgetSettlement {
 	policy: BudgetPolicy,
 	budgets: MatchedBudgets,
+	/// Reservation held for each budget, in the order of `budgets.budgets`. Empty once settled.
+	reserved: Vec<Decimal>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -441,26 +455,57 @@ impl BudgetPolicy {
 
 	/// Refreshes each matched counter before a request, logs exceeded budgets, and returns the first
 	/// exceeded budget configured to block. Audit-only budgets never block the request.
-	fn check(&self, budgets: &MatchedBudgets) -> anyhow::Result<Option<BudgetExceeded>> {
+	///
+	/// An admitted request holds each budget's reservation until it settles. Counters are checked and
+	/// reserved under their entry lock, so concurrent requests cannot both take the last headroom. If a
+	/// later budget blocks, the reservations already taken for this request are released.
+	fn admit(
+		&self,
+		budgets: &MatchedBudgets,
+	) -> anyhow::Result<Result<Vec<Decimal>, BudgetExceeded>> {
 		let now = Utc::now();
 		let mut blocked = None;
+		let mut reserved = Vec::with_capacity(budgets.budgets.len());
 		for budget in &budgets.budgets {
 			let budget_id = budget_id(&budgets.api_key_id, budget);
-			let (used, window_end, rolling) = {
-				let mut counter = self
-					.counters
-					.get_mut(&budget_id)
-					.context("budget counter was not registered")?;
+			let reservation = budget
+				.reservation
+				.map_or(Decimal::ZERO, BudgetAmount::decimal);
+			let limit = budget.limit.amount.decimal();
+			let blocks = matches!(budget.on_budget_exceeded, BudgetExceededAction::Block);
+			let (used, in_flight, exceeded, window_end, rolling) = {
+				let mut counter = match self.counters.get_mut(&budget_id) {
+					Some(counter) => counter,
+					None => {
+						self.release(budgets, &reserved);
+						anyhow::bail!("budget counter was not registered");
+					},
+				};
 				counter.refresh(now);
-				(counter.amount, counter.window_end, counter.rolling)
+				let exceeded = counter.amount >= limit
+					|| (reservation > Decimal::ZERO
+						&& counter.amount + counter.reserved + reservation > limit);
+				// A blocked request takes no reservation; later budgets are still checked and logged.
+				let admitted = !(exceeded && blocks) && blocked.is_none();
+				if admitted {
+					counter.reserved += reservation;
+				}
+				reserved.push(if admitted { reservation } else { Decimal::ZERO });
+				(
+					counter.amount,
+					counter.reserved,
+					exceeded,
+					counter.window_end,
+					counter.rolling,
+				)
 			};
-			let exceeded = used >= budget.limit.amount.decimal();
 			if exceeded {
 				tracing::warn!(
 					target: "budget",
 					api_key = budgets.api_key,
 					budget = budget.name,
 					used = %used,
+					reserved = %in_flight,
 					limit_unit = budget.limit.unit.as_str(),
 					limit_amount = %budget.limit.amount,
 					exceeded,
@@ -472,6 +517,7 @@ impl BudgetPolicy {
 					api_key = budgets.api_key,
 					budget = budget.name,
 					used = %used,
+					reserved = %in_flight,
 					limit_unit = budget.limit.unit.as_str(),
 					limit_amount = %budget.limit.amount,
 					exceeded,
@@ -479,10 +525,7 @@ impl BudgetPolicy {
 				);
 			}
 
-			if exceeded
-				&& matches!(budget.on_budget_exceeded, BudgetExceededAction::Block)
-				&& blocked.is_none()
-			{
+			if exceeded && blocks && blocked.is_none() {
 				// Retry-After is whole seconds, rounded up from the remaining window duration.
 				let retry_after = (rolling != UNBOUNDED_WINDOW).then(|| {
 					let remaining = (window_end - now).to_std().unwrap_or_default();
@@ -493,7 +536,26 @@ impl BudgetPolicy {
 				blocked = Some(BudgetExceeded { retry_after });
 			}
 		}
-		Ok(blocked)
+		if let Some(blocked) = blocked {
+			self.release(budgets, &reserved);
+			return Ok(Err(blocked));
+		}
+		Ok(Ok(reserved))
+	}
+
+	/// Returns reservations taken by [`Self::admit`] without charging them.
+	fn release(&self, budgets: &MatchedBudgets, reserved: &[Decimal]) {
+		for (budget, amount) in budgets.budgets.iter().zip(reserved) {
+			if amount.is_zero() {
+				continue;
+			}
+			if let Some(mut counter) = self
+				.counters
+				.get_mut(&budget_id(&budgets.api_key_id, budget))
+			{
+				counter.reserved = (counter.reserved - amount).max(Decimal::ZERO);
+			}
+		}
 	}
 
 	#[allow(clippy::result_large_err)]
@@ -502,12 +564,14 @@ impl BudgetPolicy {
 		log: &mut crate::telemetry::log::RequestLog,
 	) -> Result<(), ProxyError> {
 		for budgets in std::mem::take(&mut log.pending_budgets) {
-			if let Some(exceeded) = self.check(&budgets).map_err(ProxyError::Processing)? {
-				return Err(ProxyError::BudgetExceeded(exceeded));
-			}
+			let reserved = match self.admit(&budgets).map_err(ProxyError::Processing)? {
+				Ok(reserved) => reserved,
+				Err(exceeded) => return Err(ProxyError::BudgetExceeded(exceeded)),
+			};
 			log.budget_settlements.push(BudgetSettlement {
 				policy: self.clone(),
 				budgets,
+				reserved,
 			});
 		}
 		Ok(())
@@ -515,13 +579,28 @@ impl BudgetPolicy {
 
 	/// Charges completed response cost or tokens to each in-memory counter and its pending database
 	/// delta. A counter is advanced first if the request crossed a window boundary.
-	fn settle(&self, budgets: &MatchedBudgets, response: &LLMContext) {
+	///
+	/// Each budget's reservation is released; a response without the usage its unit needs is charged
+	/// the reservation instead, so unreported usage cannot bypass a reserved budget.
+	fn settle(&self, budgets: &MatchedBudgets, reserved: &[Decimal], response: &LLMContext) {
 		let now = Utc::now();
-		for budget in &budgets.budgets {
-			let charged = match budget.limit.unit {
+		for (index, budget) in budgets.budgets.iter().enumerate() {
+			let reservation = reserved.get(index).copied().unwrap_or_default();
+			let reported = match budget.limit.unit {
 				BudgetLimitUnit::Usd => response.cost.as_ref().map(|cost| cost.total()),
 				BudgetLimitUnit::Tokens => response.total_tokens.map(Decimal::from),
 			};
+			if reported.is_none() && !reservation.is_zero() {
+				tracing::warn!(
+					target: "budget",
+					api_key = budgets.api_key,
+					budget = budget.name,
+					limit_unit = budget.limit.unit.as_str(),
+					charged = %reservation,
+					"API key budget charged its reservation because usage was unavailable"
+				);
+			}
+			let charged = reported.or((!reservation.is_zero()).then_some(reservation));
 			let Some(charged) = charged else {
 				tracing::debug!(
 					target: "budget",
@@ -539,6 +618,7 @@ impl BudgetPolicy {
 				continue;
 			};
 			counter.refresh(now);
+			counter.reserved = (counter.reserved - reservation).max(Decimal::ZERO);
 			counter.amount += charged;
 			counter.pending += charged;
 			counter.updated_at = now;
@@ -560,8 +640,17 @@ impl BudgetPolicy {
 }
 
 impl BudgetSettlement {
-	pub fn settle(self, response: &LLMContext) {
-		self.policy.settle(&self.budgets, response);
+	pub fn settle(mut self, response: &LLMContext) {
+		let reserved = std::mem::take(&mut self.reserved);
+		self.policy.settle(&self.budgets, &reserved, response);
+	}
+}
+
+impl Drop for BudgetSettlement {
+	/// A request that ends without an LLM response releases its reservations without a charge.
+	fn drop(&mut self) {
+		let reserved = std::mem::take(&mut self.reserved);
+		self.policy.release(&self.budgets, &reserved);
 	}
 }
 
@@ -604,6 +693,131 @@ mod tests {
 			err.to_string(),
 			"API key budgets require config.database to be configured"
 		);
+	}
+
+	fn reserved_budget(limit: u64, reservation: u64) -> (Arc<BudgetPolicy>, MatchedBudgets) {
+		let keys: crate::http::apikey::LocalAPIKeys = serde_json::from_value(serde_json::json!({
+			"keys": [{
+				"key": "sk-reserved",
+				"metadata": {"name": "reserved-key"},
+				"budgets": [{
+					"name": "tokens",
+					"limit": {"unit": "Tokens", "amount": limit},
+					"window": {"rolling": "1h"},
+					"onBudgetExceeded": "Block",
+					"reservation": reservation
+				}]
+			}]
+		}))
+		.unwrap();
+		let authentication = keys.compile().unwrap();
+		let budgets = authentication
+			.users
+			.values()
+			.find_map(|policy| policy.budgets.clone())
+			.unwrap();
+		let policy = Arc::new(BudgetPolicy::default());
+		policy.register(&authentication.users, true).unwrap();
+		(policy, budgets)
+	}
+
+	fn admitted(policy: &Arc<BudgetPolicy>, budgets: &MatchedBudgets) -> Option<BudgetSettlement> {
+		match policy.admit(budgets).unwrap() {
+			Ok(reserved) => Some(BudgetSettlement {
+				policy: policy.as_ref().clone(),
+				budgets: budgets.clone(),
+				reserved,
+			}),
+			Err(_) => None,
+		}
+	}
+
+	fn counter(policy: &BudgetPolicy, budgets: &MatchedBudgets) -> (Decimal, Decimal) {
+		let counter = policy
+			.counters
+			.get(&budget_id(&budgets.api_key_id, &budgets.budgets[0]))
+			.unwrap();
+		(counter.amount, counter.reserved)
+	}
+
+	fn response(total_tokens: Option<u64>) -> LLMContext {
+		let mut context = LLMContext::from(crate::llm::LLMRequest::default());
+		context.total_tokens = total_tokens;
+		context
+	}
+
+	#[test]
+	fn reservations_keep_concurrent_requests_within_the_limit() {
+		let (policy, budgets) = reserved_budget(10, 4);
+		// Nothing is charged yet, but two in-flight reservations leave no room for a third.
+		let first = admitted(&policy, &budgets).expect("first request fits");
+		let second = admitted(&policy, &budgets).expect("second request fits");
+		assert!(
+			admitted(&policy, &budgets).is_none(),
+			"a third reservation would exceed 10"
+		);
+		assert_eq!(
+			counter(&policy, &budgets),
+			(Decimal::ZERO, Decimal::from(8))
+		);
+
+		// Settling charges the reported usage and frees the rest of the reservation.
+		first.settle(&response(Some(1)));
+		assert_eq!(
+			counter(&policy, &budgets),
+			(Decimal::from(1), Decimal::from(4))
+		);
+		let third = admitted(&policy, &budgets).expect("headroom returned by settlement");
+		second.settle(&response(Some(3)));
+		third.settle(&response(Some(2)));
+		assert_eq!(
+			counter(&policy, &budgets),
+			(Decimal::from(6), Decimal::ZERO)
+		);
+		// 6 charged plus a reservation of 4 still fits; 7 charged would not.
+		admitted(&policy, &budgets)
+			.expect("6 + 4 fits")
+			.settle(&response(Some(1)));
+		assert!(admitted(&policy, &budgets).is_none());
+	}
+
+	#[test]
+	fn unreported_usage_is_charged_the_reservation() {
+		let (policy, budgets) = reserved_budget(10, 4);
+		admitted(&policy, &budgets).unwrap().settle(&response(None));
+		assert_eq!(
+			counter(&policy, &budgets),
+			(Decimal::from(4), Decimal::ZERO)
+		);
+	}
+
+	#[test]
+	fn requests_without_a_response_release_their_reservation() {
+		let (policy, budgets) = reserved_budget(10, 4);
+		let pending = admitted(&policy, &budgets).unwrap();
+		assert_eq!(
+			counter(&policy, &budgets),
+			(Decimal::ZERO, Decimal::from(4))
+		);
+		drop(pending);
+		assert_eq!(counter(&policy, &budgets), (Decimal::ZERO, Decimal::ZERO));
+	}
+
+	#[test]
+	fn budgets_without_a_reservation_keep_charging_after_the_response() {
+		let (policy, budgets) = reserved_budget(10, 0);
+		let first = admitted(&policy, &budgets).unwrap();
+		let second = admitted(&policy, &budgets).unwrap();
+		first.settle(&response(Some(8)));
+		second.settle(&response(None));
+		assert_eq!(
+			counter(&policy, &budgets),
+			(Decimal::from(8), Decimal::ZERO)
+		);
+		admitted(&policy, &budgets)
+			.unwrap()
+			.settle(&response(Some(5)));
+		assert!(admitted(&policy, &budgets).is_none());
 	}
 
 	#[test]
@@ -732,6 +946,7 @@ CREATE TABLE budget_usage (
 				rolling: Duration::from_secs(60 * 60),
 			}),
 			on_budget_exceeded: BudgetExceededAction::Block,
+			reservation: None,
 		};
 		let now = Utc::now();
 		let (window_start, window_end) = budget_window(now, Duration::from_secs(60 * 60)).unwrap();
@@ -813,6 +1028,7 @@ CREATE TABLE budget_usage (
 				rolling: Duration::from_secs(60 * 60),
 			}),
 			on_budget_exceeded: BudgetExceededAction::Block,
+			reservation: None,
 		};
 		let mut expired_residue =
 			BudgetCounter::configured(&definition("key", &usd_budget), now).unwrap();

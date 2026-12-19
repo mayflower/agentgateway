@@ -8419,7 +8419,7 @@
       "type": "string"
     },
     "Budget": {
-      "description": "A named budget attached to a standalone API key.\n\nUsage is charged after an LLM response when the provider reports the tokens or cost required by\nthe configured unit. Requests with unavailable usage are logged but cannot be charged or blocked\nretroactively.",
+      "description": "A named budget attached to a standalone API key.\n\nUsage is charged after an LLM response when the provider reports the tokens or cost required by\nthe configured unit. Without a `reservation`, requests with unavailable usage are logged but\ncannot be charged, and concurrent requests admitted below the limit can together exceed it.",
       "type": "object",
       "properties": {
         "name": {
@@ -8444,6 +8444,18 @@
         "onBudgetExceeded": {
           "description": "Action taken when the budget is exceeded.",
           "$ref": "#/$defs/BudgetExceededAction"
+        },
+        "reservation": {
+          "description": "Amount, in the limit's unit, held for each admitted request until its usage is settled.\nA request is admitted only while the charged usage, all in-flight reservations and its own\nreservation stay within the limit, so concurrent requests on one gateway cannot overspend it\nas long as no single request costs more than the reservation. A completed response without\nthe usage the unit needs is charged the reservation. Requests that end without an LLM\nresponse release their reservation without a charge.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetAmount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false,

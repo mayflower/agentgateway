@@ -411,6 +411,7 @@ impl BudgetCounter {
 				None => Decimal::ZERO,
 			},
 			pending: Decimal::ZERO,
+			reserved: Decimal::ZERO,
 			unit: row.unit,
 			rolling: (row.window_end - row.window_start)
 				.to_std()

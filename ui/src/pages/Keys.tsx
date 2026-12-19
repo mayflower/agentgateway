@@ -591,7 +591,11 @@ function KeyEditor(props: {
 				(budget.window && !budget.window.rolling.trim()) ||
 				!Number.isFinite(budget.limit.amount) ||
 				budget.limit.amount < 0 ||
-				(budget.limit.unit === 'Tokens' && !Number.isInteger(budget.limit.amount))
+				(budget.limit.unit === 'Tokens' && !Number.isInteger(budget.limit.amount)) ||
+				(budget.reservation != null &&
+					(!Number.isFinite(budget.reservation) ||
+						budget.reservation < 0 ||
+						(budget.limit.unit === 'Tokens' && !Number.isInteger(budget.reservation))))
 		) || new Set(budgetNames).size !== budgetNames.length;
 	const merged = useMergedEdits(props.previousId ? props.initial : undefined, virtualKey(), [
 		'$defs',
@@ -1056,6 +1060,24 @@ function BudgetEditor(props: {
 												}
 											/>
 										</FieldGroup>
+										<Field
+											label="Reservation per request"
+											hint="Held while a request runs and charged when the provider reports no usage. Leave empty to charge only reported usage."
+										>
+											<InputNumber
+												style={{ width: '100%' }}
+												min={0}
+												step={budget.limit.unit === 'USD' ? 0.01 : 1}
+												aria-label={`Budget ${index + 1} reservation`}
+												value={budget.reservation ?? null}
+												onChange={value =>
+													updateBudget(index, {
+														...budget,
+														reservation: value ?? undefined
+													})
+												}
+											/>
+										</Field>
 										<FieldGroup label="When limit is reached" className="api-key-budget-form-wide">
 											<SegmentedControl
 												ariaLabel={`Budget ${index + 1} enforcement`}
